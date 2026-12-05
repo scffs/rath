@@ -139,7 +139,8 @@ impl JwksFetcher for HttpJwksFetcher {
       .map_err(|error| match error {
         ResponseBodyError::ReadFailed(_) => JwksFetchError::Unavailable,
         ResponseBodyError::TooLarge => JwksFetchError::InvalidResponse,
-      })?;
+      })?
+      .to_vec();
 
     Ok(JwksFetch::Modified {
       encoded,

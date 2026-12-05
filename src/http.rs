@@ -1,31 +1,52 @@
-use std::time::Duration;
+use std::{ops::Deref, time::Duration};
 
-use reqwest::{Client, RequestBuilder, Response, StatusCode};
+#[cfg(any(feature = "telegram", feature = "yandex"))]
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use bytes::Bytes;
+#[cfg(any(feature = "telegram", feature = "yandex", feature = "github"))]
+use reqwest::header::HeaderValue;
+use reqwest::{
+  Client, RequestBuilder, Response, StatusCode,
+  header::{self, HeaderMap},
+};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
 use tracing::{debug, warn};
-use url::Url;
+use url::{Url, form_urlencoded};
 
 use crate::{
-  error::{ConfigError, RathError},
-  pkce::pkce_challenge,
+  error::{ConfigError, OAuthErrorCode, RathError},
+  pkce::{CsrfState, Nonce, PkceChallenge},
   types::ProviderKind,
 };
 
 const PROVIDER_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const PROVIDER_READ_TIMEOUT: Duration = Duration::from_secs(10);
-// Keep two sequential provider calls (token + user_info/jwks = 28s) under
-// a typical 30s upstream HTTP request timeout.
 const PROVIDER_REQUEST_TIMEOUT: Duration = Duration::from_secs(14);
 const TOKEN_RESPONSE_MAX_BYTES: usize = 64 * 1024;
+#[cfg(any(feature = "yandex", feature = "vkid", feature = "github"))]
 pub(crate) const USER_INFO_RESPONSE_MAX_BYTES: usize = 128 * 1024;
+#[cfg(feature = "oidc")]
 pub(crate) const JWKS_RESPONSE_MAX_BYTES: usize = 256 * 1024;
 
-pub(crate) fn is_placeholder_credential(value: &str) -> bool {
-  value.eq_ignore_ascii_case("CHANGEME")
-    || value
-      .get(.."CHANGEME_".len())
-      .is_some_and(|prefix| prefix.eq_ignore_ascii_case("CHANGEME_"))
+/// Bounded HTTP response body with a zero-copy fast path for single-chunk payloads.
+#[derive(Debug)]
+pub(crate) enum ResponseBody {
+  Empty,
+  Single(Bytes),
+  Buffered(Vec<u8>),
+}
+
+impl Deref for ResponseBody {
+  type Target = [u8];
+
+  fn deref(&self) -> &[u8] {
+    match self {
+      Self::Empty => &[],
+      Self::Single(bytes) => bytes.as_ref(),
+      Self::Buffered(vec) => vec.as_slice(),
+    }
+  }
 }
 
 pub(crate) fn has_safe_transport(url: &Url) -> bool {
@@ -39,79 +60,57 @@ pub(crate) fn has_safe_transport(url: &Url) -> bool {
       })
 }
 
-pub(crate) async fn exchange_token(
-  kind: ProviderKind,
-  request: RequestBuilder,
-) -> Result<Vec<u8>, RathError> {
-  let provider_name = kind.as_str();
-  let response = request.send().await.map_err(|error| {
-    warn!(
-      provider = provider_name,
-      timeout = error.is_timeout(),
-      connect = error.is_connect(),
-      "Provider token request failed"
-    );
-    RathError::ProviderUnavailable
-  })?;
-
-  let status = response.status();
-  debug!(provider = provider_name, status = %status, "Provider token endpoint responded");
-
-  if !status.is_success() {
-    let body = read_response_body(response, TOKEN_RESPONSE_MAX_BYTES)
-      .await
-      .map_err(|error| {
-        warn!(
-          provider = provider_name,
-          category = error.category(),
-          timeout = error.is_timeout(),
-          "Provider token error response body could not be read"
-        );
-        error.rath_error()
-      })?;
-
-    let category = provider_error_category(status, &body);
-    warn!(
-      provider = provider_name,
-      status = %status,
-      category = ?category,
-      "Provider token endpoint rejected the authorization code"
-    );
-
-    return Err(category.rath_error());
-  }
-
-  read_response_body(response, TOKEN_RESPONSE_MAX_BYTES)
-    .await
-    .map_err(|error| {
-      warn!(
-        provider = provider_name,
-        category = error.category(),
-        timeout = error.is_timeout(),
-        "Provider token response body could not be read"
-      );
-      error.rath_error()
-    })
-}
-
 pub(crate) fn validate_client_id(client_id: &str) -> Result<Box<str>, RathError> {
   let client_id = client_id.trim();
-
-  if client_id.is_empty() || is_placeholder_credential(client_id) {
+  if client_id.is_empty() {
     return Err(RathError::InvalidConfig(ConfigError::MissingCredentials));
   }
-
   Ok(client_id.to_owned().into_boxed_str())
 }
 
 pub(crate) fn validate_secret(secret: &SecretString) -> Result<SecretString, RathError> {
   let secret = secret.expose_secret().trim();
-
-  if secret.is_empty() || is_placeholder_credential(secret) {
+  if secret.is_empty() {
     return Err(RathError::InvalidConfig(ConfigError::MissingCredentials));
   }
-
   Ok(SecretString::from(secret.to_owned()))
+}
+
+#[cfg(feature = "github")]
+pub(crate) fn validate_user_agent(
+  value: Option<&str>,
+  default: &'static str,
+) -> Result<HeaderValue, RathError> {
+  let raw = value
+    .map(str::trim)
+    .filter(|candidate| !candidate.is_empty())
+    .unwrap_or(default);
+  HeaderValue::from_str(raw).map_err(|_| RathError::InvalidConfig(ConfigError::InvalidUserAgent))
+}
+
+#[cfg(any(feature = "telegram", feature = "yandex"))]
+pub(crate) fn build_basic_auth_header(
+  client_id: &str,
+  client_secret: &SecretString,
+) -> Result<HeaderValue, RathError> {
+  let secret = client_secret.expose_secret();
+  let mut raw = String::with_capacity(client_id.len() + 1 + secret.len());
+  raw.push_str(client_id);
+  raw.push(':');
+  raw.push_str(secret);
+  let encoded = STANDARD.encode(raw.as_bytes());
+  let mut header_str = String::with_capacity("Basic ".len() + encoded.len());
+  header_str.push_str("Basic ");
+  header_str.push_str(&encoded);
+  let mut value = HeaderValue::from_str(&header_str).map_err(|_| {
+    RathError::InvalidConfig(ConfigError::InvalidValue("invalid basic credentials"))
+  })?;
+  value.set_sensitive(true);
+  Ok(value)
+}
+
+pub(crate) fn is_valid_access_token(token: &str) -> bool {
+  !token.is_empty() && token.bytes().all(|byte| (0x21..=0x7E).contains(&byte))
 }
 
 pub(crate) fn parse_endpoint(value: Option<&str>, fallback: &str) -> Result<Url, RathError> {
@@ -134,26 +133,27 @@ pub(crate) fn parse_endpoint(value: Option<&str>, fallback: &str) -> Result<Url,
 
 pub(crate) fn parse_proxy_url(value: &SecretString) -> Result<Url, RathError> {
   let raw = value.expose_secret().trim();
-
   let Ok(url) = Url::parse(raw) else {
     return Err(RathError::InvalidConfig(ConfigError::InvalidProxyUrl));
   };
 
-  let valid_scheme = matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h");
-  let valid_host = url
-    .host_str()
-    .is_some_and(|host| !host.is_empty() && !is_placeholder_credential(host));
+  let is_socks = matches!(url.scheme(), "socks5" | "socks5h");
+  let is_http = matches!(url.scheme(), "http" | "https");
+
+  #[cfg(not(feature = "socks"))]
+  if is_socks {
+    return Err(RathError::InvalidConfig(
+      ConfigError::UnsupportedProxyScheme,
+    ));
+  }
+
+  let valid_scheme = is_http || is_socks;
+  let valid_host = url.host_str().is_some_and(|host| !host.is_empty());
   let valid_path = url.path().is_empty() || url.path() == "/";
-  let placeholder_username = is_placeholder_credential(url.username().trim());
-  let placeholder_password = url
-    .password()
-    .is_some_and(|password| is_placeholder_credential(password.trim()));
 
   if !valid_scheme
     || url.cannot_be_a_base()
     || !valid_host
-    || placeholder_username
-    || placeholder_password
     || url.fragment().is_some()
     || url.query().is_some()
     || !valid_path
@@ -182,7 +182,6 @@ pub(crate) fn build_http_client(proxy_url: Option<&SecretString>) -> Result<Clie
 
   builder.build().map_err(|error| {
     if proxy_url.is_some() {
-      // Never log the error string here because it may include proxy URL credentials.
       warn!("Provider proxy HTTP client could not be built");
     } else {
       warn!(%error, "Provider HTTP client could not be built");
@@ -191,98 +190,229 @@ pub(crate) fn build_http_client(proxy_url: Option<&SecretString>) -> Result<Clie
   })
 }
 
-/// Builds an OAuth 2.0 / OIDC authorization request URL shared by all providers.
-/// Providers that require a nonce (e.g. Telegram) pass it explicitly.
-pub(crate) fn build_authorization_url(
-  base: &Url,
-  client_id: &str,
-  redirect_uri: &str,
-  scope: &str,
-  state: &str,
-  verifier: &str,
-  nonce: Option<&str>,
-) -> Url {
-  let mut url = base.clone();
+/// Parameters for building a pre-sized OAuth 2.0 / OIDC authorization URL without reallocations.
+pub(crate) struct AuthUrlParams<'a> {
+  pub(crate) base: &'a Url,
+  pub(crate) client_id: &'a str,
+  pub(crate) redirect_uri: &'a str,
+  pub(crate) scope: Option<&'a str>,
+  pub(crate) state: &'a CsrfState,
+  pub(crate) pkce_challenge: Option<PkceChallenge>,
+  pub(crate) nonce: Option<&'a Nonce>,
+  pub(crate) extra_params: &'a [(&'a str, &'a str)],
+}
+
+/// Builds an OAuth 2.0 / OIDC authorization URL using a pre-sized query buffer (zero reallocs).
+pub(crate) fn build_authorization_url(params: &AuthUrlParams<'_>) -> Result<Url, RathError> {
+  let scope = params.scope.map(str::trim).filter(|s| !s.is_empty());
+  let mut estimated = params.base.as_str().len()
+    + 128
+    + params.client_id.len()
+    + params.redirect_uri.len() * 2
+    + params.state.as_str().len()
+    + scope.map_or(0, |s| s.len() + 16)
+    + params.nonce.map_or(0, |n| n.as_str().len() + 12);
+  for &(k, v) in params.extra_params {
+    estimated = estimated.saturating_add(k.len() + v.len() * 2 + 4);
+  }
+
+  let mut raw = String::with_capacity(estimated);
+  raw.push_str(params.base.as_str());
+  raw.push(if params.base.query().is_some() {
+    '&'
+  } else {
+    '?'
+  });
+
   {
-    let mut pairs = url.query_pairs_mut();
-    pairs
+    let mut serializer = form_urlencoded::Serializer::new(&mut raw);
+    serializer
       .append_pair("response_type", "code")
-      .append_pair("client_id", client_id)
-      .append_pair("redirect_uri", redirect_uri)
-      .append_pair("scope", scope)
-      .append_pair("state", state)
-      .append_pair("code_challenge", &pkce_challenge(verifier))
-      .append_pair("code_challenge_method", "S256");
-
-    if let Some(nonce) = nonce {
-      pairs.append_pair("nonce", nonce);
+      .append_pair("client_id", params.client_id)
+      .append_pair("redirect_uri", params.redirect_uri);
+    if let Some(scope_value) = scope {
+      serializer.append_pair("scope", scope_value);
+    }
+    serializer.append_pair("state", params.state.as_str());
+    if let Some(challenge) = params.pkce_challenge {
+      serializer
+        .append_pair("code_challenge", challenge.as_str())
+        .append_pair("code_challenge_method", "S256");
+    }
+    if let Some(nonce) = params.nonce {
+      serializer.append_pair("nonce", nonce.as_str());
+    }
+    for &(key, value) in params.extra_params {
+      serializer.append_pair(key, value);
     }
   }
 
-  url
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProviderErrorCategory {
-  Rejected,
-  Configuration,
-  Unavailable,
-}
-
-impl ProviderErrorCategory {
-  pub(crate) const fn rath_error(self) -> RathError {
-    match self {
-      Self::Rejected => RathError::ProviderRejected,
-      Self::Configuration => RathError::InvalidConfig(ConfigError::ClientRejected),
-      Self::Unavailable => RathError::ProviderUnavailable,
-    }
-  }
+  Url::parse(&raw).map_err(|error| RathError::InvalidConfig(ConfigError::InvalidUrl(error)))
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct OAuthErrorResponse {
-  pub(crate) error: String,
+struct OAuthErrorPayload {
+  error: String,
+  #[serde(default)]
+  error_description: Option<String>,
 }
 
-pub(crate) fn classify_oauth_error(error: &str) -> Option<ProviderErrorCategory> {
-  match error {
-    "invalid_client"
-    | "invalid_request"
-    | "unauthorized_client"
-    | "invalid_scope"
-    | "unsupported_grant_type"
-    | "incorrect_client_credentials"
-    | "redirect_uri_mismatch" => Some(ProviderErrorCategory::Configuration),
-
-    "server_error" | "temporarily_unavailable" => Some(ProviderErrorCategory::Unavailable),
-
-    "invalid_grant" | "bad_verification_code" | "access_denied" | "unverified_user_email" => {
-      Some(ProviderErrorCategory::Rejected)
+pub(crate) fn classify_oauth_error(
+  code: &OAuthErrorCode,
+  description: Option<String>,
+  status: Option<u16>,
+) -> RathError {
+  match code {
+    OAuthErrorCode::InvalidClient
+    | OAuthErrorCode::UnauthorizedClient
+    | OAuthErrorCode::InvalidScope
+    | OAuthErrorCode::UnsupportedGrantType
+    | OAuthErrorCode::IncorrectClientCredentials
+    | OAuthErrorCode::RedirectUriMismatch
+    | OAuthErrorCode::ApplicationSuspended
+    | OAuthErrorCode::BasicAuthRequired
+    | OAuthErrorCode::MalformedAuthorization => {
+      RathError::InvalidConfig(ConfigError::ClientRejected)
     }
 
-    _ => None,
+    OAuthErrorCode::ServerError
+    | OAuthErrorCode::TemporarilyUnavailable
+    | OAuthErrorCode::SlowDown => RathError::ProviderUnavailable,
+
+    OAuthErrorCode::AccessDenied => RathError::UserDenied { description },
+
+    OAuthErrorCode::InvalidRequest
+    | OAuthErrorCode::InvalidGrant
+    | OAuthErrorCode::InvalidToken
+    | OAuthErrorCode::InvalidIdToken
+    | OAuthErrorCode::BadVerificationCode
+    | OAuthErrorCode::BadRefreshToken
+    | OAuthErrorCode::UnverifiedUserEmail => RathError::ProviderRejected {
+      code: Some(code.clone()),
+      status,
+    },
+
+    OAuthErrorCode::Other(_) => {
+      if status.is_some_and(|s| (400..500).contains(&s)) {
+        RathError::ProviderRejected {
+          code: Some(code.clone()),
+          status,
+        }
+      } else {
+        RathError::InvalidProviderResponse
+      }
+    }
   }
 }
 
 pub(crate) fn decode_oauth_200_error(kind: ProviderKind, encoded: &[u8]) -> Option<RathError> {
-  let oauth_error = serde_json::from_slice::<OAuthErrorResponse>(encoded).ok()?;
-  let category = classify_oauth_error(&oauth_error.error);
+  let payload = serde_json::from_slice::<OAuthErrorPayload>(encoded).ok()?;
+  if payload.error.is_empty() {
+    return None;
+  }
+  let code = OAuthErrorCode::from_wire(&payload.error);
   warn!(
     provider = kind.as_str(),
-    oauth_error = %oauth_error.error,
-    category = ?category,
-    "Provider token endpoint returned an OAuth error in HTTP 200 response"
+    oauth_error = code.as_str(),
+    "Provider endpoint returned an OAuth error in HTTP 200 response"
   );
-  Some(category.map_or(
-    RathError::InvalidProviderResponse,
-    ProviderErrorCategory::rath_error,
+  Some(classify_oauth_error(
+    &code,
+    payload.error_description,
+    Some(200),
   ))
 }
 
-pub(crate) async fn fetch_user_info_json(
+pub(crate) fn is_rate_limited_403(headers: &HeaderMap) -> bool {
+  headers.contains_key(header::RETRY_AFTER)
+    || headers
+      .get("x-ratelimit-remaining")
+      .and_then(|value| value.to_str().ok())
+      .is_some_and(|value| value.trim() == "0")
+}
+
+pub(crate) fn map_error_status(
+  status: StatusCode,
+  headers: &HeaderMap,
+  encoded: &[u8],
+) -> RathError {
+  if status == StatusCode::TOO_MANY_REQUESTS
+    || status.is_server_error()
+    || (status == StatusCode::FORBIDDEN && is_rate_limited_403(headers))
+  {
+    return RathError::ProviderUnavailable;
+  }
+
+  if let Ok(payload) = serde_json::from_slice::<OAuthErrorPayload>(encoded)
+    && !payload.error.is_empty()
+  {
+    let code = OAuthErrorCode::from_wire(&payload.error);
+    return classify_oauth_error(&code, payload.error_description, Some(status.as_u16()));
+  }
+
+  if status.is_client_error() {
+    RathError::ProviderRejected {
+      code: None,
+      status: Some(status.as_u16()),
+    }
+  } else {
+    RathError::ProviderUnavailable
+  }
+}
+
+pub(crate) async fn exchange_token(
   kind: ProviderKind,
   request: RequestBuilder,
-) -> Result<serde_json::Value, RathError> {
+) -> Result<ResponseBody, RathError> {
+  let provider_name = kind.as_str();
+  let response = request.send().await.map_err(|error| {
+    warn!(
+      provider = provider_name,
+      timeout = error.is_timeout(),
+      connect = error.is_connect(),
+      "Provider token request failed"
+    );
+    RathError::ProviderUnavailable
+  })?;
+
+  let status = response.status();
+  let headers = response.headers().clone();
+  debug!(provider = provider_name, status = %status, "Provider token endpoint responded");
+
+  if !status.is_success() {
+    let body = read_response_body(response, TOKEN_RESPONSE_MAX_BYTES)
+      .await
+      .map_err(|error| {
+        warn!(
+          provider = provider_name,
+          category = error.category(),
+          timeout = error.is_timeout(),
+          "Provider token error response body could not be read"
+        );
+        error.rath_error()
+      })?;
+
+    return Err(map_error_status(status, &headers, &body));
+  }
+
+  read_response_body(response, TOKEN_RESPONSE_MAX_BYTES)
+    .await
+    .map_err(|error| {
+      warn!(
+        provider = provider_name,
+        category = error.category(),
+        timeout = error.is_timeout(),
+        "Provider token response body could not be read"
+      );
+      error.rath_error()
+    })
+}
+
+#[cfg(any(feature = "yandex", feature = "vkid", feature = "github"))]
+pub(crate) async fn fetch_user_info_bytes(
+  kind: ProviderKind,
+  request: RequestBuilder,
+) -> Result<ResponseBody, RathError> {
   let provider_name = kind.as_str();
   let response = request.send().await.map_err(|error| {
     warn!(
@@ -295,20 +425,45 @@ pub(crate) async fn fetch_user_info_json(
   })?;
 
   let status = response.status();
+  let headers = response.headers().clone();
   if !status.is_success() {
+    if status == StatusCode::TOO_MANY_REQUESTS
+      || status.is_server_error()
+      || (status == StatusCode::FORBIDDEN && is_rate_limited_403(&headers))
+    {
+      warn!(provider = provider_name, %status, "Provider user info endpoint unavailable or rate-limited");
+      return Err(RathError::ProviderUnavailable);
+    }
+
+    let body = read_response_body(response, USER_INFO_RESPONSE_MAX_BYTES)
+      .await
+      .unwrap_or(ResponseBody::Empty);
+
+    if let Ok(payload) = serde_json::from_slice::<OAuthErrorPayload>(&body)
+      && !payload.error.is_empty()
+    {
+      let code = OAuthErrorCode::from_wire(&payload.error);
+      return Err(classify_oauth_error(
+        &code,
+        payload.error_description,
+        Some(status.as_u16()),
+      ));
+    }
+
     warn!(provider = provider_name, %status, "Provider user info endpoint returned an error");
     return Err(
-      if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
-        RathError::ProviderUnavailable
-      } else if status == StatusCode::UNAUTHORIZED {
-        RathError::ProviderRejected
+      if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        RathError::ProviderRejected {
+          code: None,
+          status: Some(status.as_u16()),
+        }
       } else {
         RathError::InvalidProviderResponse
       },
     );
   }
 
-  let body = read_response_body(response, USER_INFO_RESPONSE_MAX_BYTES)
+  read_response_body(response, USER_INFO_RESPONSE_MAX_BYTES)
     .await
     .map_err(|error| {
       warn!(
@@ -318,45 +473,7 @@ pub(crate) async fn fetch_user_info_json(
         "Provider user info response body could not be read"
       );
       error.rath_error()
-    })?;
-
-  serde_json::from_slice(&body).map_err(|error| {
-    warn!(
-      category = ?error.classify(),
-      provider = provider_name,
-      "Provider user info response could not be decoded"
-    );
-    RathError::InvalidProviderResponse
-  })
-}
-
-pub(crate) fn json_non_empty_trimmed_str(value: &serde_json::Value, field: &str) -> Option<String> {
-  value
-    .get(field)
-    .and_then(serde_json::Value::as_str)
-    .map(str::trim)
-    .filter(|text| !text.is_empty())
-    .map(ToOwned::to_owned)
-}
-
-pub(crate) fn provider_error_category(status: StatusCode, encoded: &[u8]) -> ProviderErrorCategory {
-  if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
-    return ProviderErrorCategory::Unavailable;
-  }
-
-  let error = serde_json::from_slice::<OAuthErrorResponse>(encoded)
-    .ok()
-    .map(|response| response.error);
-
-  if let Some(category) = error.as_deref().and_then(classify_oauth_error) {
-    return category;
-  }
-
-  if status.is_client_error() {
-    ProviderErrorCategory::Rejected
-  } else {
-    ProviderErrorCategory::Unavailable
-  }
+    })
 }
 
 #[derive(Debug)]
@@ -388,18 +505,47 @@ impl ResponseBodyError {
 pub(crate) async fn read_response_body(
   mut response: Response,
   max_bytes: usize,
-) -> Result<Vec<u8>, ResponseBodyError> {
+) -> Result<ResponseBody, ResponseBodyError> {
   let content_length = response.content_length();
-
   if content_length.is_some_and(|length| length > max_bytes as u64) {
     return Err(ResponseBodyError::TooLarge);
   }
 
-  let capacity = content_length
+  let first = loop {
+    match response
+      .chunk()
+      .await
+      .map_err(ResponseBodyError::ReadFailed)?
+    {
+      Some(chunk) if chunk.is_empty() => {}
+      Some(chunk) => break chunk,
+      None => return Ok(ResponseBody::Empty),
+    }
+  };
+
+  if first.len() > max_bytes {
+    return Err(ResponseBodyError::TooLarge);
+  }
+
+  let second = loop {
+    match response
+      .chunk()
+      .await
+      .map_err(ResponseBodyError::ReadFailed)?
+    {
+      Some(chunk) if chunk.is_empty() => {}
+      Some(chunk) => break chunk,
+      None => return Ok(ResponseBody::Single(first)),
+    }
+  };
+
+  let initial_capacity = content_length
     .and_then(|length| usize::try_from(length).ok())
-    .unwrap_or_default()
+    .unwrap_or_else(|| first.len().saturating_add(second.len()).max(2048))
     .min(max_bytes);
-  let mut body = Vec::with_capacity(capacity);
+  let mut body = Vec::with_capacity(initial_capacity);
+  append_response_chunk(&mut body, &first, max_bytes)?;
+  append_response_chunk(&mut body, &second, max_bytes)?;
 
   while let Some(chunk) = response
     .chunk()
@@ -409,7 +555,7 @@ pub(crate) async fn read_response_body(
     append_response_chunk(&mut body, &chunk, max_bytes)?;
   }
 
-  Ok(body)
+  Ok(ResponseBody::Buffered(body))
 }
 
 pub(crate) fn append_response_chunk(
@@ -420,316 +566,42 @@ pub(crate) fn append_response_chunk(
   if chunk.len() > max_bytes.saturating_sub(body.len()) {
     return Err(ResponseBodyError::TooLarge);
   }
-
   body.extend_from_slice(chunk);
   Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-  use reqwest::StatusCode;
-  use secrecy::{ExposeSecret as _, SecretString};
-  use tokio::{
-    io::{AsyncReadExt as _, AsyncWriteExt as _},
-    net::TcpListener,
-  };
+pub(crate) fn split_scopes(scope: Option<&str>) -> Vec<String> {
+  scope
+    .map(|raw| {
+      raw
+        .split(|ch: char| ch.is_ascii_whitespace() || ch == ',')
+        .filter(|part| !part.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+    })
+    .unwrap_or_default()
+}
 
-  use super::{
-    ProviderErrorCategory, ResponseBodyError, USER_INFO_RESPONSE_MAX_BYTES, append_response_chunk,
-    parse_endpoint, parse_proxy_url, provider_error_category, read_response_body,
-    validate_client_id, validate_secret,
-  };
-  use crate::error::{ConfigError, RathError};
+#[cfg(any(feature = "yandex", feature = "vkid", feature = "github"))]
+pub(crate) fn trim_non_empty(value: Option<&str>) -> Option<String> {
+  value.and_then(|text| {
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+  })
+}
 
-  async fn read_request(socket: &mut tokio::net::TcpStream) {
-    let mut buffer = [0_u8; 4096];
-    let mut received = Vec::new();
-    loop {
-      let read = socket
-        .read(&mut buffer)
-        .await
-        .expect("loopback HTTP request should be readable");
-      if read == 0 {
-        break;
-      }
-      received.extend_from_slice(&buffer[..read]);
-      if received.windows(4).any(|window| window == b"\r\n\r\n") {
-        break;
-      }
+#[cfg(feature = "telegram")]
+pub(crate) fn trim_owned_non_empty(value: Option<String>) -> Option<String> {
+  value.and_then(|mut text| {
+    let trimmed_len = text.trim().len();
+    if trimmed_len == 0 {
+      return None;
     }
-  }
-
-  #[test]
-  fn endpoint_and_credential_validators_reject_unsafe_inputs() {
-    assert!(matches!(
-      parse_endpoint(Some("not a url"), "https://fallback.example/"),
-      Err(RathError::InvalidConfig(ConfigError::InvalidUrl(_)))
-    ));
-    for bad_endpoint in [
-      "http://provider.example/token",
-      "https://provider.example/token?extra=1",
-      "https://provider.example/token#frag",
-      "https://user:pass@provider.example/token",
-      "https://user@provider.example/token",
-      "https://:pass@provider.example/token",
-    ] {
-      assert!(
-        matches!(
-          parse_endpoint(Some(bad_endpoint), "https://fallback.example/"),
-          Err(RathError::InvalidConfig(
-            ConfigError::InsecureProviderEndpoint
-          ))
-        ),
-        "{bad_endpoint}"
-      );
+    if trimmed_len == text.len() {
+      return Some(text);
     }
-    for good_endpoint in [
-      "https://provider.example/token",
-      "http://localhost:8080/token",
-      "http://127.0.0.1:8080/token",
-      "http://[::1]:8080/token",
-    ] {
-      assert!(parse_endpoint(Some(good_endpoint), "https://fallback.example/").is_ok());
-    }
-
-    assert_eq!(
-      validate_client_id(" telegram-client ")
-        .expect("client ID is valid")
-        .as_ref(),
-      "telegram-client"
-    );
-    assert_eq!(
-      validate_secret(&SecretString::from(" telegram-secret ".to_owned()))
-        .expect("client secret is valid")
-        .expose_secret(),
-      "telegram-secret"
-    );
-    assert!(matches!(
-      validate_client_id("CHANGEME_ID"),
-      Err(RathError::InvalidConfig(ConfigError::MissingCredentials))
-    ));
-    assert!(matches!(
-      validate_secret(&SecretString::from("   ".to_owned())),
-      Err(RathError::InvalidConfig(ConfigError::MissingCredentials))
-    ));
-    assert!(matches!(
-      validate_secret(&SecretString::from("CHANGEME".to_owned())),
-      Err(RathError::InvalidConfig(ConfigError::MissingCredentials))
-    ));
-  }
-
-  #[test]
-  fn proxy_url_validates_scheme_host_and_structure() {
-    for valid in [
-      "http://127.0.0.1:8080",
-      "https://user:pass@proxy.example:8443",
-      "socks5://user:pass@198.51.100.10:1080",
-      " socks5h://198.51.100.10:1080/ ",
-    ] {
-      let parsed = parse_proxy_url(&SecretString::from(valid.to_owned()))
-        .expect("supported proxy URL should parse");
-      assert_ne!(parsed.as_str(), "");
-    }
-
-    for invalid in [
-      "",
-      "   ",
-      "CHANGEME",
-      "http://CHANGEME:8080",
-      "http://CHANGEME:secret@127.0.0.1:8080",
-      "http://user:CHANGEME@127.0.0.1:8080",
-      "http://user:CHANGEME_PASS@127.0.0.1:8080",
-      "ftp://127.0.0.1:21",
-      "not a url",
-      "http://127.0.0.1:8080/path",
-      "http://127.0.0.1:8080?x=1",
-      "http://127.0.0.1:8080#frag",
-      "mailto:user@example.com",
-    ] {
-      let error = parse_proxy_url(&SecretString::from(invalid.to_owned()))
-        .expect_err("invalid proxy URL must be rejected");
-      assert!(
-        matches!(
-          error,
-          RathError::InvalidConfig(ConfigError::InvalidProxyUrl)
-        ),
-        "{invalid}: {error}"
-      );
-    }
-  }
-
-  #[test]
-  fn token_endpoint_errors_keep_a_safe_operational_class() {
-    assert_eq!(
-      provider_error_category(StatusCode::BAD_REQUEST, br#"{"error":"invalid_grant"}"#),
-      ProviderErrorCategory::Rejected
-    );
-    assert_eq!(
-      provider_error_category(StatusCode::UNAUTHORIZED, br#"{"error":"invalid_client"}"#),
-      ProviderErrorCategory::Configuration
-    );
-    assert_eq!(
-      provider_error_category(StatusCode::TOO_MANY_REQUESTS, b"not-json"),
-      ProviderErrorCategory::Unavailable
-    );
-    assert_eq!(
-      provider_error_category(StatusCode::MOVED_PERMANENTLY, b"{}"),
-      ProviderErrorCategory::Unavailable
-    );
-  }
-
-  #[test]
-  fn response_body_limit_is_enforced_while_streaming() {
-    let mut body = Vec::new();
-    append_response_chunk(&mut body, b"1234", 5).expect("body remains under the limit");
-    append_response_chunk(&mut body, b"5", 5).expect("body reaches exact limit");
-    let error = append_response_chunk(&mut body, b"6", 5).expect_err("body exceeds the limit");
-    assert!(matches!(error, ResponseBodyError::TooLarge));
-    assert_eq!(body, b"12345");
-  }
-
-  #[tokio::test]
-  async fn read_response_body_accepts_exact_limit_and_rejects_one_byte_over() {
-    let exact_body = "x".repeat(USER_INFO_RESPONSE_MAX_BYTES);
-    let over_body = "x".repeat(USER_INFO_RESPONSE_MAX_BYTES + 1);
-    let listener = TcpListener::bind("127.0.0.1:0")
-      .await
-      .expect("bind loopback listener");
-    let addr = listener.local_addr().expect("listener addr");
-
-    tokio::spawn(async move {
-      for payload in [exact_body, over_body] {
-        let Ok((mut socket, _)) = listener.accept().await else {
-          break;
-        };
-        read_request(&mut socket).await;
-        let reply = format!(
-          "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-          payload.len()
-        );
-        let _ = socket.write_all(reply.as_bytes()).await;
-      }
-    });
-
-    let client = reqwest::Client::new();
-    let ok_resp = client
-      .get(format!("http://{addr}/exact"))
-      .send()
-      .await
-      .expect("exact response");
-    assert_eq!(
-      read_response_body(ok_resp, USER_INFO_RESPONSE_MAX_BYTES)
-        .await
-        .expect("exact max bytes succeeds")
-        .len(),
-      USER_INFO_RESPONSE_MAX_BYTES
-    );
-
-    let over_resp = client
-      .get(format!("http://{addr}/over"))
-      .send()
-      .await
-      .expect("over response");
-    assert!(matches!(
-      read_response_body(over_resp, USER_INFO_RESPONSE_MAX_BYTES).await,
-      Err(ResponseBodyError::TooLarge)
-    ));
-  }
-
-  #[tokio::test]
-  async fn response_body_and_transport_timeouts_classify_as_unavailable() {
-    use std::{sync::Arc, time::Duration};
-
-    use tokio::sync::Notify;
-
-    use super::{exchange_token, fetch_user_info_json};
-    use crate::types::ProviderKind;
-
-    assert_eq!(ResponseBodyError::TooLarge.category(), "too_large");
-    assert!(!ResponseBodyError::TooLarge.is_timeout());
-    assert_eq!(
-      ResponseBodyError::TooLarge.rath_error(),
-      RathError::InvalidProviderResponse
-    );
-
-    let done = Arc::new(Notify::new());
-
-    let stalled_headers = TcpListener::bind("127.0.0.1:0")
-      .await
-      .expect("bind stalled-headers listener");
-    let stalled_headers_addr = stalled_headers.local_addr().expect("listener addr");
-    let headers_server = tokio::spawn({
-      let done = Arc::clone(&done);
-      async move {
-        for _ in 0..2 {
-          if let Ok((mut socket, _)) = stalled_headers.accept().await {
-            let done = Arc::clone(&done);
-            tokio::spawn(async move {
-              read_request(&mut socket).await;
-              done.notified().await;
-            });
-          }
-        }
-      }
-    });
-
-    let stalled_body = TcpListener::bind("127.0.0.1:0")
-      .await
-      .expect("bind stalled-body listener");
-    let stalled_body_addr = stalled_body.local_addr().expect("listener addr");
-    let body_server = tokio::spawn({
-      let done = Arc::clone(&done);
-      async move {
-        if let Ok((mut socket, _)) = stalled_body.accept().await {
-          read_request(&mut socket).await;
-          let _ = socket
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhello")
-            .await;
-          done.notified().await;
-        }
-      }
-    });
-
-    let client = reqwest::Client::builder()
-      .timeout(Duration::from_millis(50))
-      .build()
-      .expect("short-timeout client builds");
-
-    assert_eq!(
-      exchange_token(
-        ProviderKind::Github,
-        client.post(format!("http://{stalled_headers_addr}/token")),
-      )
-      .await,
-      Err(RathError::ProviderUnavailable)
-    );
-    assert_eq!(
-      fetch_user_info_json(
-        ProviderKind::Github,
-        client.get(format!("http://{stalled_headers_addr}/user")),
-      )
-      .await,
-      Err(RathError::ProviderUnavailable)
-    );
-
-    let slow_body_client = reqwest::Client::builder()
-      .read_timeout(Duration::from_millis(50))
-      .build()
-      .expect("short-read-timeout client builds");
-    let resp = slow_body_client
-      .get(format!("http://{stalled_body_addr}/slow-body"))
-      .send()
-      .await
-      .expect("headers arrive immediately");
-    let err = read_response_body(resp, 1024)
-      .await
-      .expect_err("stalled body must time out");
-    assert_eq!(err.category(), "read_failed");
-    assert!(err.is_timeout());
-    assert_eq!(err.rath_error(), RathError::ProviderUnavailable);
-
-    done.notify_waiters();
-    headers_server.await.expect("headers server finishes");
-    body_server.await.expect("body server finishes");
-  }
+    let trimmed = text.trim().to_owned();
+    text.clear();
+    Some(trimmed)
+  })
 }

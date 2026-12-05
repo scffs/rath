@@ -1,4 +1,5 @@
 //! Public-API contract tests for `JwksResolver`, `HttpJwksFetcher`, and `MonotonicClock`.
+#![cfg(feature = "oidc")]
 
 use std::{
   collections::VecDeque,
