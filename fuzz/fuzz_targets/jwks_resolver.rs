@@ -7,6 +7,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use jsonwebtoken::Algorithm;
 use libfuzzer_sys::fuzz_target;
 use rath::{JwksFetch, JwksFetchError, JwksFetcher, JwksResolver, MonotonicClock};
 
@@ -124,9 +125,22 @@ fuzz_target!(|input: &[u8]| {
   let resolver = JwksResolver::with_clock(fetcher, clock.clone());
 
   runtime().block_on(async {
-    for (step, kid) in queries {
+    for (idx, (step, kid)) in queries.into_iter().enumerate() {
       clock.advance(step);
-      let _ = resolver.resolve(&kid).await;
+      match idx % 4 {
+        0 => {
+          let _ = resolver.resolve(&kid).await;
+        }
+        1 => {
+          let _ = resolver.resolve_for_algorithm(&kid, Algorithm::RS256).await;
+        }
+        2 => {
+          let _ = resolver.resolve_for_algorithm(&kid, Algorithm::ES256).await;
+        }
+        _ => {
+          let _ = resolver.resolve_for_algorithm(&kid, Algorithm::EdDSA).await;
+        }
+      }
     }
   });
 });

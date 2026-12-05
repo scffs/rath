@@ -7,109 +7,121 @@
 
 Async OAuth 2.0 and OIDC login client for Rust (`Rust + OAuth`).
 
-`rath` handles the external OAuth 2.0 / OIDC login protocol layer — authorization URL generation with RFC 7636 PKCE (`S256`), hardened server-to-server token exchange, OIDC ID-token signature verification with single-flight JWKS caching, and normalized identity extraction — while leaving session persistence, CSRF/PKCE/nonce storage, cookies, and user models under your application's control.
+`rath` handles the external OAuth 2.0 / OIDC protocol layer — typed CSRF/PKCE/nonce primitives, authorization URL generation with RFC 7636 PKCE (`S256`), hardened server-to-server token exchange, OIDC ID-token signature verification with single-flight JWKS caching, token refresh/revocation, and normalized identity extraction — while leaving session persistence, cookies, and user models under your application's control.
 
 ## Supported providers
 
-| Provider | Config / Variant | Protocol & Notes |
+| Provider | Feature / Config | Protocol & Highlights |
 | --- | --- | --- |
-| **Telegram Login** | `TelegramConfig` / `ProviderKind::Telegram` | OIDC (`openid profile`), PKCE `S256`, pinned `RS256` ID-token verification with single-flight JWKS caching, `ETag` revalidation, bounded last-known-good fallback, and optional HTTP/HTTPS/SOCKS5 proxy |
-| **Yandex ID** | `YandexConfig` / `ProviderKind::Yandex` | OAuth 2.0 (`login:info login:avatar`), PKCE `S256`, `OAuth` profile lookup, validated Yandex avatar URL construction |
-| **VK ID** | `VkIdConfig` / `ProviderKind::VkId` | Public-client PKCE OAuth 2.1 with branded sub-provider selection (`VkIdService::VkId`, `VkIdService::OkRu`, `VkIdService::MailRu`), `device_id` and `state` validation |
-| **GitHub** | `GithubConfig` / `ProviderKind::Github` | OAuth 2.0 (`read:user`), PKCE `S256`, configurable `User-Agent`, HTTP 200 OAuth error classification |
+| **Telegram Login** | `telegram` (`oidc`) / `TelegramConfig` | OIDC (`RS256`, `ES256`, `EdDSA`), single-flight JWKS caching (`Arc<DecodingKey>`, `ETag`/`304`, LKG fallback), Bot API numeric `id`, `phone_number`, direct `verify_telegram_id_token` for JS/mobile SDKs |
+| **Yandex ID** | `yandex` / `YandexConfig` | OAuth 2.0 (`oauth.yandex.ru` / `oauth.yandex.com`), confidential & public PKCE-only modes, optional `Authorization: Basic`, configurable `scopes` & `optional_scopes`, `default_email`/`default_phone`, validated avatar URLs, `refresh_token`, `revoke_token` |
+| **VK ID** | `vkid` / `VkIdConfig` | OAuth 2.1 PKCE (`id.vk.ru`) with branded sub-providers (`VkId`, `OkRu`, `MailRu`), strict form-body transport, confidential `service_token` + `client_ip`, `lang_id`/`scheme`/`prompt`, `email`/`phone`/`verified`, `refresh_token`, `revoke_token`, `logout_vkid` |
+| **GitHub** | `github` / `GithubConfig` | OAuth Apps & GitHub Apps (`Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2022-11-28`), PKCE `S256` (optional opt-out for legacy GHES), `with_enterprise_base_url`, primary verified email resolution via `/user/emails`, `403` rate-limit detection, rotating `refresh_token` |
 
-## Security & transport highlights
+## Feature flags
 
-- **PKCE `S256` everywhere** (`PkcePair`, `pkce_challenge`, `random_token`).
-- **Hardened HTTP transport**: redirects disabled, explicit connect/read/total timeouts, bounded streaming response reads, no implicit environment proxy leakage (`no_proxy` unless configured per provider).
-- **Config validation at build time**: rejects blank or `CHANGEME*` placeholder credentials, duplicate providers, malformed proxies, and non-HTTPS (non-loopback) endpoints.
-- **Secret hygiene**: client secrets and proxy URLs use `secrecy::SecretString`; callback codes and PKCE verifiers are redacted in `Debug`; provider access/refresh tokens are discarded after `VerifiedIdentity` extraction.
-- **Resilient JWKS resolver**: single-flight refresh, `Cache-Control: max-age` and `ETag`/`304 Not Modified` support, failure backoff, bounded last-known-good fallback, and injectable `JwksFetcher` / `MonotonicClock` traits for deterministic tests.
-
-## Installation
-
-Add `rath` as a git dependency in your `Cargo.toml`:
+All four providers and `reqwest-rustls` are enabled by default. Disable defaults to compile only what you need (for example, a GitHub-only app avoids compiling `jsonwebtoken`, `tokio`, and `aws-lc-rs`):
 
 ```toml
 [dependencies]
-rath = { git = "https://github.com/scffs/rath", branch = "main" }
+rath = { git = "https://github.com/scffs/rath", branch = "main", default-features = false, features = ["github", "reqwest-rustls"] }
 ```
+
+| Feature | Enables |
+| --- | --- |
+| `default` | `telegram`, `yandex`, `vkid`, `github`, `reqwest-rustls` |
+| `telegram` | Telegram Login OIDC provider (implies `oidc`) |
+| `oidc` | `jwks` module (`jsonwebtoken`, `tokio`, `async-trait`, `serde_json/raw_value`) |
+| `yandex` | Yandex ID provider |
+| `vkid` | VK ID (VK / OK.ru / Mail.ru) provider |
+| `github` | GitHub OAuth / GitHub Apps provider |
+| `reqwest-rustls` | `reqwest` Rustls TLS backend |
+| `reqwest-native-tls` | `reqwest` native TLS backend |
+| `socks` | `socks5://` and `socks5h://` proxy support (HTTP/HTTPS proxies work without this feature) |
 
 ## Quick start
 
-### 1. Build the client and generate an authorization redirect
+### 1. Build the client and start an authorization flow
 
 ```rust
 use rath::{
-  AuthorizationRequest, AuthorizationStart, GithubConfig, PkcePair, ProviderKind, Rath,
-  TelegramConfig, VkIdConfig, VkIdService, YandexConfig, random_token,
+  AuthorizationStart, GithubConfig, ProviderKind, Rath, TelegramConfig, VkIdConfig, VkIdService,
+  YandexConfig,
 };
 
 fn build_client() -> Result<Rath, rath::RathError> {
   Rath::builder()
     .telegram(TelegramConfig::new("tg-client-id", "tg-client-secret"))
     .yandex(YandexConfig::new("yandex-client-id", "yandex-client-secret"))
-    .vkid(VkIdConfig::new("vkid-app-id"))
-    .github(GithubConfig::new("gh-client-id", "gh-client-secret").with_user_agent("my-app"))
+    .vkid(VkIdConfig::new("vkid-app-id").with_service_token("vkid-service-token"))
+    .github(
+      GithubConfig::new("gh-client-id", "gh-client-secret")
+        .with_scopes(["read:user", "user:email"])
+        .with_fetch_primary_email(true)
+        .with_user_agent("my-app"),
+    )
     .build()
 }
 
 fn start_login(auth: &Rath) -> Result<(), rath::RathError> {
   assert!(auth.is_enabled(ProviderKind::VkId));
 
-  // Persist `state`, `pkce.verifier()`, and `nonce` with your pending login flow.
-  let pkce = PkcePair::generate();
-  let state = random_token();
-  let nonce = random_token();
+  // Generates CsrfState, PkceVerifier, and (for Telegram) Nonce in one call.
+  // Persist flow.state, flow.pkce_verifier, and flow.nonce server-side.
+  let flow = auth.start_authorization(
+    &AuthorizationStart::vkid(VkIdService::OkRu),
+    "https://app.example/auth/vkid/callback",
+  )?;
 
-  let redirect_url = auth.authorization_url(AuthorizationRequest {
-    start: AuthorizationStart::VkId {
-      service: VkIdService::OkRu,
-    },
-    redirect_uri: "https://app.example/auth/vkid/callback",
-    state: &state,
-    pkce_verifier: pkce.verifier(),
-    nonce: &nonce,
-  })?;
-
-  println!("Redirect user to: {redirect_url}");
+  println!("Redirect user to: {}", flow.url);
   Ok(())
 }
 ```
 
-For config-file-driven registration, pass an iterator of `ProviderConfig` values to `Rath::from_configs(...)`.
+Use `RathBuilder::http_client(reqwest::Client)` to reuse an existing application HTTP client pool across direct providers, or `Rath::authorization_url(AuthorizationRequest { .. })` when managing `CsrfState` / `PkcePair` / `Nonce` explicitly.
 
-### 2. Exchange the callback for a `VerifiedIdentity`
-
-After validating the returned `state` against your stored login flow, exchange the callback code:
+### 2. Parse the callback and exchange for an `ExchangeResult`
 
 ```rust
-use rath::{CallbackCode, ExchangeRequest, Rath, VerifiedIdentity};
+use rath::{
+  CsrfState, ExchangeRequest, ExchangeResult, Nonce, PkceVerifier, ProviderKind, Rath,
+  parse_callback,
+};
 
 async fn finish_login(
   auth: &Rath,
-  code: String,
-  device_id: Option<String>,
-  state: &str,
-  pkce_verifier: &str,
-  nonce: &str,
-) -> Result<VerifiedIdentity, rath::RathError> {
-  let callback = CallbackCode::VkId { code, device_id };
-  auth
-    .exchange(ExchangeRequest {
-      callback: &callback,
-      redirect_uri: "https://app.example/auth/vkid/callback",
-      state,
-      pkce_verifier,
-      nonce,
-    })
-    .await
+  query_pairs: &[(&str, &str)],
+  expected_state: &CsrfState,
+  pkce_verifier: &PkceVerifier,
+  nonce: Option<&Nonce>,
+) -> Result<ExchangeResult, rath::RathError> {
+  let (callback, returned_state) =
+    parse_callback(ProviderKind::VkId, query_pairs.iter().copied())?.into_result()?;
+  if &returned_state != expected_state {
+    return Err(rath::RathError::InvalidFlow);
+  }
+
+  let mut request = ExchangeRequest::new(
+    &callback,
+    "https://app.example/auth/vkid/callback",
+    expected_state,
+    pkce_verifier,
+  );
+  if let Some(n) = nonce {
+    request = request.with_nonce(n);
+  }
+
+  // `result.identity` holds normalized profile fields; `result.tokens` holds SecretString tokens
+  // (safely dropped and zeroized if you only need login identity).
+  auth.exchange(request).await
 }
 ```
 
-## Extending with more providers
+## Security & performance highlights
 
-`rath` keeps a compact typed surface (`ProviderConfig`, `ProviderKind`, `AuthorizationStart`, `CallbackCode`) so additional OAuth 2.0 and OIDC providers can be added cleanly behind the same `Rath` facade without coupling application code to upstream protocol quirks.
+- **Typed protocol primitives**: `CsrfState`, `Nonce`, `PkceVerifier` (RFC 7636 `43..=128` validated, `SecretString`-backed), and stack-allocated 43-byte `PkceChallenge` (`0` heap allocs) prevent parameter-swap bugs and secret leaks.
+- **Zero-copy deserialization & low-allocation hot paths**: single-chunk `Bytes` response fast-path, pre-sized `authorization_url` formatting (`0` reallocs), borrowed `#[derive(Deserialize)]` structs (no `serde_json::Value` DOM), `&RawValue` JWKS parsing, cached `Arc<DecodingKey>`, and pre-built `Validation` / `HeaderValue`s.
+- **Hardened HTTP transport**: redirects disabled, explicit connect/read/total timeouts, bounded streaming response reads, `403` rate-limit detection, typed `OAuthErrorCode` & `RathError::is_retryable()`, and isolated per-provider proxies.
 
 ## Development
 
@@ -122,15 +134,13 @@ mise exec -- just setup
 mise exec -- just check
 ```
 
-`just setup` installs the stable Rust components (`clippy`, `rustfmt`) and configures the repository's Git hooks via `prek` from `.pre-commit-config.yaml`. The `pre-commit` hook checks formatting for Rust changes across the main crate and `fuzz/`, and the `pre-push` hook runs the full local quality gate (`just check`).
+`just setup` installs the stable Rust components (`clippy`, `rustfmt`) and configures Git hooks via `prek` from `.pre-commit-config.yaml`.
 
-Use `mise exec -- just` to list all available recipes:
-
-- `just check` — runs formatting checks, strict Clippy (`-D warnings`), full unit/integration/doc test suites, and rustdoc (`-D warnings`)
-- `just coverage` — writes an HTML coverage report to `target/llvm-cov/html/index.html` (requires `llvm-tools-preview` and `cargo-llvm-cov`)
-- `just miri` — runs Miri under strict isolation on `tests/pure_contracts.rs`
-- `just mutants` — runs `cargo-mutants` mutation testing (also sharded weekly and run on PR diffs in the Robustness workflow)
-- `just audit` — audits `Cargo.lock` and `fuzz/Cargo.lock` with `cargo-audit`
+- `just check` — formatting checks (main + `fuzz/`), strict Clippy (`-D warnings`), tests + doctests, and `rustdoc -D warnings`
+- `just coverage` — HTML coverage report at `target/llvm-cov/html/index.html`
+- `just miri` — strict-isolation Miri run on `tests/pure_contracts.rs`
+- `just mutants` — `cargo-mutants` mutation testing
+- `just audit` — RustSec audit on `Cargo.lock` and `fuzz/Cargo.lock`
 
 See [`fuzz/README.md`](fuzz/README.md) for running the libFuzzer AddressSanitizer targets locally.
 

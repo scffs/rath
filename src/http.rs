@@ -605,3 +605,304 @@ pub(crate) fn trim_owned_non_empty(value: Option<String>) -> Option<String> {
     Some(trimmed)
   })
 }
+
+#[cfg(test)]
+mod tests {
+  use std::{sync::Arc, time::Duration};
+
+  use reqwest::{
+    StatusCode,
+    header::{HeaderMap, HeaderValue},
+  };
+  use secrecy::SecretString;
+  use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::TcpListener,
+    sync::Notify,
+  };
+
+  use super::{
+    ResponseBody, ResponseBodyError, append_response_chunk, classify_oauth_error,
+    decode_oauth_200_error, exchange_token, is_rate_limited_403, map_error_status, parse_endpoint,
+    parse_proxy_url, read_response_body, validate_client_id, validate_secret,
+  };
+  use crate::{
+    error::{ConfigError, OAuthErrorCode, RathError},
+    types::ProviderKind,
+  };
+
+  async fn read_request(socket: &mut tokio::net::TcpStream) {
+    let mut buf = [0_u8; 4096];
+    let mut received = Vec::new();
+    while let Ok(read) = socket.read(&mut buf).await {
+      if read == 0 {
+        break;
+      }
+      received.extend_from_slice(&buf[..read]);
+      if received.windows(4).any(|w| w == b"\r\n\r\n") {
+        break;
+      }
+    }
+  }
+
+  #[test]
+  fn validators_classify_endpoints_proxies_and_oauth_errors() {
+    assert!(matches!(
+      parse_endpoint(Some("not a url"), "https://fallback.example/"),
+      Err(RathError::InvalidConfig(ConfigError::InvalidUrl(_)))
+    ));
+    for bad in [
+      "http://provider.example/token",
+      "https://provider.example/token?a=1",
+      "https://provider.example/token#frag",
+      "https://user:pass@provider.example/token",
+    ] {
+      assert_eq!(
+        parse_endpoint(Some(bad), "https://fallback.example/"),
+        Err(RathError::InvalidConfig(
+          ConfigError::InsecureProviderEndpoint
+        ))
+      );
+    }
+    for good in [
+      "https://provider.example/token",
+      "http://localhost:8080/token",
+      "http://127.0.0.1:8080/token",
+      "http://[::1]:8080/token",
+    ] {
+      assert!(parse_endpoint(Some(good), "https://fallback.example/").is_ok());
+    }
+
+    assert_eq!(
+      validate_client_id("   "),
+      Err(RathError::InvalidConfig(ConfigError::MissingCredentials))
+    );
+    assert_eq!(
+      validate_secret(&SecretString::from("  ".to_owned())).err(),
+      Some(RathError::InvalidConfig(ConfigError::MissingCredentials))
+    );
+
+    assert!(parse_proxy_url(&SecretString::from("http://127.0.0.1:8080".to_owned())).is_ok());
+    assert!(
+      parse_proxy_url(&SecretString::from(
+        "https://proxy.example:8443/".to_owned()
+      ))
+      .is_ok()
+    );
+    assert_eq!(
+      parse_proxy_url(&SecretString::from("ftp://127.0.0.1:21".to_owned())),
+      Err(RathError::InvalidConfig(ConfigError::InvalidProxyUrl))
+    );
+
+    let mut headers = HeaderMap::new();
+    assert!(!is_rate_limited_403(&headers));
+    headers.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
+    assert!(is_rate_limited_403(&headers));
+
+    assert_eq!(
+      map_error_status(StatusCode::FORBIDDEN, &headers, b"{}"),
+      RathError::ProviderUnavailable
+    );
+    assert_eq!(
+      map_error_status(StatusCode::BAD_REQUEST, &HeaderMap::new(), b"not-json"),
+      RathError::ProviderRejected {
+        code: None,
+        status: Some(400),
+      }
+    );
+    assert_eq!(
+      map_error_status(StatusCode::MOVED_PERMANENTLY, &HeaderMap::new(), b"{}"),
+      RathError::ProviderUnavailable
+    );
+    assert_eq!(
+      classify_oauth_error(&OAuthErrorCode::Other("custom".into()), None, Some(400)),
+      RathError::ProviderRejected {
+        code: Some(OAuthErrorCode::Other("custom".into())),
+        status: Some(400),
+      }
+    );
+    assert_eq!(
+      classify_oauth_error(&OAuthErrorCode::Other("custom".into()), None, Some(200)),
+      RathError::InvalidProviderResponse
+    );
+    assert_eq!(
+      decode_oauth_200_error(ProviderKind::Github, br#"{"error":""}"#),
+      None
+    );
+
+    let mut body = Vec::new();
+    append_response_chunk(&mut body, b"abcd", 4).expect("exact limit");
+    assert!(matches!(
+      append_response_chunk(&mut body, b"e", 4),
+      Err(ResponseBodyError::TooLarge)
+    ));
+    assert_eq!(ResponseBodyError::TooLarge.category(), "too_large");
+    assert!(!ResponseBodyError::TooLarge.is_timeout());
+    assert_eq!(
+      ResponseBodyError::TooLarge.rath_error(),
+      RathError::InvalidProviderResponse
+    );
+  }
+
+  #[tokio::test]
+  async fn read_response_body_handles_empty_single_chunked_and_oversized() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+      .await
+      .expect("bind loopback");
+    let addr = listener.local_addr().expect("addr");
+
+    let server = tokio::spawn(async move {
+      let replies: &[&[u8]] = &[
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n6\r\n123456\r\n0\r\n\r\n",
+      ];
+      for reply in replies {
+        if let Ok((mut s, _)) = listener.accept().await {
+          read_request(&mut s).await;
+          let _ = s.write_all(reply).await;
+        }
+      }
+      if let Ok((mut s, _)) = listener.accept().await {
+        read_request(&mut s).await;
+        let _ = s
+          .write_all(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n",
+          )
+          .await;
+        let _ = s.flush().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let _ = s.write_all(b"3\r\ndef\r\n0\r\n\r\n").await;
+      }
+    });
+
+    let client = reqwest::Client::new();
+    let empty = read_response_body(
+      client
+        .get(format!("http://{addr}/1"))
+        .send()
+        .await
+        .expect("empty"),
+      16,
+    )
+    .await
+    .expect("empty succeeds");
+    assert!(matches!(empty, ResponseBody::Empty));
+    assert!(empty.is_empty());
+
+    let single = read_response_body(
+      client
+        .get(format!("http://{addr}/2"))
+        .send()
+        .await
+        .expect("single"),
+      16,
+    )
+    .await
+    .expect("single succeeds");
+    assert!(matches!(single, ResponseBody::Single(_)));
+    assert_eq!(&*single, b"hello");
+
+    assert!(matches!(
+      read_response_body(
+        client
+          .get(format!("http://{addr}/3"))
+          .send()
+          .await
+          .expect("oversized"),
+        4,
+      )
+      .await,
+      Err(ResponseBodyError::TooLarge)
+    ));
+
+    let multi = read_response_body(
+      client
+        .get(format!("http://{addr}/4"))
+        .send()
+        .await
+        .expect("multi"),
+      16,
+    )
+    .await
+    .expect("multi succeeds");
+    assert_eq!(&*multi, b"abcdef");
+
+    server.await.expect("server done");
+  }
+
+  #[tokio::test]
+  async fn transport_truncation_timeout_and_refused_map_to_unavailable() {
+    let done = Arc::new(Notify::new());
+    let listener = TcpListener::bind("127.0.0.1:0")
+      .await
+      .expect("bind loopback");
+    let addr = listener.local_addr().expect("addr");
+
+    let server = tokio::spawn({
+      let done = Arc::clone(&done);
+      async move {
+        if let Ok((mut s, _)) = listener.accept().await {
+          read_request(&mut s).await;
+          let _ = s
+            .write_all(
+              b"HTTP/1.1 400 Bad Request\r\nContent-Length: 100\r\nConnection: close\r\n\r\npart",
+            )
+            .await;
+        }
+        if let Ok((mut s, _)) = listener.accept().await {
+          read_request(&mut s).await;
+          let _ = s
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhi")
+            .await;
+          done.notified().await;
+        }
+      }
+    });
+
+    let client = reqwest::Client::builder()
+      .read_timeout(Duration::from_millis(60))
+      .build()
+      .expect("client builds");
+
+    assert_eq!(
+      exchange_token(
+        ProviderKind::Github,
+        client.post(format!("http://{addr}/truncated")),
+      )
+      .await
+      .err(),
+      Some(RathError::ProviderUnavailable)
+    );
+
+    let err = read_response_body(
+      client
+        .get(format!("http://{addr}/stalled"))
+        .send()
+        .await
+        .expect("stalled"),
+      1024,
+    )
+    .await
+    .expect_err("stalled times out");
+    assert_eq!(err.category(), "read_failed");
+    assert!(err.is_timeout());
+    assert_eq!(err.rath_error(), RathError::ProviderUnavailable);
+
+    done.notify_waiters();
+    server.await.expect("server done");
+
+    let dead = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let dead_addr = dead.local_addr().expect("addr");
+    drop(dead);
+    assert_eq!(
+      exchange_token(
+        ProviderKind::Github,
+        client.post(format!("http://{dead_addr}/token")),
+      )
+      .await
+      .err(),
+      Some(RathError::ProviderUnavailable)
+    );
+  }
+}

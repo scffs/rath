@@ -1,7 +1,10 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use rath::{CallbackCode, PkcePair, ProviderKind, VkIdService, pkce_challenge};
+use rath::{
+  CallbackCode, CsrfState, Nonce, OAuthErrorCode, PkcePair, PkceVerifier, ProviderKind,
+  VkIdService, parse_callback,
+};
 
 fuzz_target!(|input: &[u8]| {
   let Ok(text) = std::str::from_utf8(input) else {
@@ -9,18 +12,27 @@ fuzz_target!(|input: &[u8]| {
     return;
   };
 
-  let challenge = pkce_challenge(text);
-  assert_eq!(challenge.len(), 43);
-  assert!(
-    challenge
-      .bytes()
-      .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-  );
+  if let Ok(verifier) = PkceVerifier::new(text) {
+    let challenge = verifier.challenge();
+    assert_eq!(challenge.as_str().len(), 43);
+    assert!(
+      challenge
+        .as_str()
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    );
 
-  let pair = PkcePair::from_verifier(text);
-  assert_eq!(pair.verifier(), text);
-  assert_eq!(pair.challenge(), challenge);
-  assert!(format!("{pair:?}").contains("[REDACTED]"));
+    let pair = PkcePair::from_verifier(verifier);
+    assert_eq!(pair.verifier().as_str(), text);
+    assert_eq!(pair.challenge(), challenge);
+    assert!(format!("{pair:?}").contains("[REDACTED]"));
+    assert!(!format!("{pair:?}").contains(text));
+  }
+
+  let _ = CsrfState::new(text);
+  let _ = Nonce::new(text);
+  let code = OAuthErrorCode::from_wire(text);
+  assert_eq!(code.as_str(), text);
 
   if let Ok(kind) = text.parse::<ProviderKind>() {
     assert_eq!(kind.as_str(), text);
@@ -36,6 +48,15 @@ fuzz_target!(|input: &[u8]| {
     assert_eq!(service.as_str(), text);
     assert_eq!(service.to_string(), text);
   }
+
+  let _ = parse_callback(
+    ProviderKind::VkId,
+    [("code", text), ("state", text), ("device_id", text)],
+  );
+  let _ = parse_callback(
+    ProviderKind::Github,
+    [("error", text), ("error_description", text)],
+  );
 
   let secret_code = format!("fuzz-secret-code-{text}");
   let secret_device = format!("fuzz-secret-device-{text}");

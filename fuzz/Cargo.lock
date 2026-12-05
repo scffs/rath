@@ -867,6 +867,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64",
+ "bytes",
  "jsonwebtoken",
  "rand",
  "reqwest",
@@ -885,6 +886,7 @@ name = "rath-fuzz"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "jsonwebtoken",
  "libfuzzer-sys",
  "rath",
  "serde_json",
@@ -915,7 +917,6 @@ dependencies = [
  "rustls-pki-types",
  "rustls-platform-verifier",
  "serde",
- "serde_json",
  "serde_urlencoded",
  "sync_wrapper",
  "tokio",

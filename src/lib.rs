@@ -363,3 +363,52 @@ impl Rath {
     self.providers.get(&kind).ok_or(RathError::ProviderNotFound)
   }
 }
+
+#[cfg(all(test, feature = "github"))]
+mod tests {
+  use crate::{
+    AuthorizationStart, ConfigError, GithubConfig, ProviderKind, Rath, RathError,
+    RevokeTokenRequest,
+  };
+  use secrecy::SecretString;
+
+  #[tokio::test]
+  async fn builder_custom_client_debug_and_unsupported_operations_behave_cleanly() {
+    let custom_client = reqwest::Client::new();
+    let rath = Rath::builder()
+      .http_client(custom_client.clone())
+      .github(GithubConfig::new("gh-id", "gh-secret"))
+      .build()
+      .expect("client builds with injected reqwest client");
+    assert!(rath.is_enabled(ProviderKind::Github));
+    assert!(!rath.is_enabled(ProviderKind::Telegram));
+    assert_eq!(rath.enabled_providers(), vec![ProviderKind::Github]);
+    assert!(format!("{rath:?}").contains("Github"));
+
+    let flow = rath
+      .start_authorization(&AuthorizationStart::github(), "https://app.example/cb")
+      .expect("start_authorization builds flow");
+    assert_eq!(flow.url.scheme(), "https");
+    assert!(flow.nonce.is_none());
+
+    assert_eq!(
+      Rath::from_configs_with_client(
+        [
+          GithubConfig::new("gh-1", "sec-1").into(),
+          GithubConfig::new("gh-2", "sec-2").into(),
+        ],
+        custom_client,
+      )
+      .err(),
+      Some(RathError::InvalidConfig(ConfigError::DuplicateProvider))
+    );
+
+    let tok = SecretString::from("tok".to_owned());
+    assert_eq!(
+      rath
+        .revoke_token(RevokeTokenRequest::new(ProviderKind::Github, &tok))
+        .await,
+      Err(RathError::UnsupportedOperation)
+    );
+  }
+}

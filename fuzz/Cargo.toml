@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 async-trait = "0.1"
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 libfuzzer-sys = "0.4"
 rath = { path = ".." }
 serde_json = "1.0"

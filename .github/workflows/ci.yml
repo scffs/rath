@@ -41,6 +41,42 @@ jobs:
       - name: Run documentation tests
         run: cargo +stable test --locked --doc
 
+  features:
+    name: Feature matrix (${{ matrix.label }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: github-only
+            args: --no-default-features --features github,reqwest-rustls
+          - label: yandex-only
+            args: --no-default-features --features yandex,reqwest-rustls
+          - label: vkid-only
+            args: --no-default-features --features vkid,reqwest-rustls
+          - label: telegram-only
+            args: --no-default-features --features telegram,reqwest-rustls
+          - label: all-features
+            args: --all-features
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Clippy
+        run: rustup component add --toolchain stable clippy
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        with:
+          shared-key: rath-features-${{ matrix.label }}
+          cache-bin: 'false'
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Clippy and test feature combination
+        run: |
+          cargo +stable clippy --locked ${{ matrix.args }} --all-targets -- -D warnings
+          cargo +stable test --locked ${{ matrix.args }} --all-targets
+
   msrv:
     name: MSRV (1.94)
     runs-on: ubuntu-24.04

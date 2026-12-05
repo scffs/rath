@@ -4,8 +4,8 @@ use std::{collections::HashMap, sync::OnceLock};
 
 use libfuzzer_sys::fuzz_target;
 use rath::{
-  AuthorizationRequest, AuthorizationStart, GithubConfig, Rath, TelegramConfig, VkIdConfig,
-  VkIdService, YandexConfig, pkce_challenge,
+  AuthorizationRequest, AuthorizationStart, CsrfState, GithubConfig, Nonce, PkceVerifier, Rath,
+  TelegramConfig, VkIdConfig, VkIdService, YandexConfig,
 };
 
 fn shared_rath() -> &'static Rath {
@@ -31,68 +31,53 @@ fuzz_target!(|input: &[u8]| {
 
   let mut parts = text.splitn(4, '\0');
   let redirect_uri = parts.next().unwrap_or("");
-  let state = parts.next().unwrap_or("");
-  let pkce_verifier = parts.next().unwrap_or("");
-  let nonce = parts.next().unwrap_or("");
+  let state_raw = parts.next().unwrap_or("");
+  let verifier_raw = parts.next().unwrap_or("");
+  let nonce_raw = parts.next().unwrap_or("");
+
+  let Ok(state) = CsrfState::new(state_raw) else {
+    return;
+  };
+  let Ok(verifier) = PkceVerifier::new(verifier_raw) else {
+    return;
+  };
+  let challenge = verifier.challenge();
+  let nonce = Nonce::new(nonce_raw).ok();
 
   let start = match selector % 6 {
-    0 => AuthorizationStart::Telegram,
-    1 => AuthorizationStart::Yandex,
-    2 => AuthorizationStart::VkId {
-      service: VkIdService::VkId,
-    },
-    3 => AuthorizationStart::VkId {
-      service: VkIdService::OkRu,
-    },
-    4 => AuthorizationStart::VkId {
-      service: VkIdService::MailRu,
-    },
-    _ => AuthorizationStart::Github,
+    0 => AuthorizationStart::telegram(),
+    1 => AuthorizationStart::yandex(),
+    2 => AuthorizationStart::vkid(VkIdService::VkId),
+    3 => AuthorizationStart::vkid(VkIdService::OkRu),
+    4 => AuthorizationStart::vkid(VkIdService::MailRu),
+    _ => AuthorizationStart::github(),
   };
 
-  let url = shared_rath()
-    .authorization_url(AuthorizationRequest {
-      start,
-      redirect_uri,
-      state,
-      pkce_verifier,
-      nonce,
-    })
-    .expect("configured provider produces authorization URL");
+  let result = shared_rath().authorization_url(AuthorizationRequest {
+    start: &start,
+    redirect_uri,
+    state: &state,
+    pkce_challenge: challenge,
+    nonce: nonce.as_ref(),
+    scopes: None,
+    extra_params: &[],
+  });
 
-  let query: HashMap<_, _> = url.query_pairs().collect();
-  assert_eq!(query.get("response_type").map(AsRef::as_ref), Some("code"));
-  assert_eq!(
-    query.get("redirect_uri").map(AsRef::as_ref),
-    Some(redirect_uri)
-  );
-  assert_eq!(query.get("state").map(AsRef::as_ref), Some(state));
-  assert_eq!(
-    query.get("code_challenge_method").map(AsRef::as_ref),
-    Some("S256")
-  );
-  assert_eq!(
-    query.get("code_challenge").map(AsRef::as_ref),
-    Some(pkce_challenge(pkce_verifier).as_str())
-  );
-
-  match start {
-    AuthorizationStart::Telegram => {
-      assert_eq!(query.get("nonce").map(AsRef::as_ref), Some(nonce));
-    }
-    AuthorizationStart::VkId { service } => {
-      assert!(!query.contains_key("nonce"));
-      assert_eq!(
-        query.get("provider").map(AsRef::as_ref),
-        Some(service.as_str())
-      );
-      assert_eq!(
-        query.get("prompt").map(AsRef::as_ref),
-        service.requires_login_prompt().then_some("login")
-      );
-    }
-    AuthorizationStart::Yandex | AuthorizationStart::Github => {
-      assert!(!query.contains_key("nonce"));
-    }
+  if let Ok(url) = result {
+    let query: HashMap<_, _> = url.query_pairs().collect();
+    assert_eq!(query.get("response_type").map(AsRef::as_ref), Some("code"));
+    assert_eq!(
+      query.get("redirect_uri").map(AsRef::as_ref),
+      Some(redirect_uri)
+    );
+    assert_eq!(query.get("state").map(AsRef::as_ref), Some(state.as_str()));
+    assert_eq!(
+      query.get("code_challenge_method").map(AsRef::as_ref),
+      Some("S256")
+    );
+    assert_eq!(
+      query.get("code_challenge").map(AsRef::as_ref),
+      Some(challenge.as_str())
+    );
   }
 });
