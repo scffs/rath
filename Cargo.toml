@@ -9,6 +9,14 @@ repository = "https://github.com/scffs/rath"
 readme = "README.md"
 keywords = ["oauth2", "oidc", "pkce", "auth", "yandex"]
 categories = ["authentication", "web-programming"]
+exclude = [
+  "/.cargo/",
+  "/.github/",
+  "/.pre-commit-config.yaml",
+  "/fuzz/",
+  "/justfile",
+  "/mise.toml",
+]
 
 [dependencies]
 async-trait = "0.1"

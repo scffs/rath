@@ -1,8 +1,7 @@
 name: CI
 
-on:
+'on':
   push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -13,40 +12,51 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
   check:
-    name: Format, Lint, Test & Docs
-    runs-on: ubuntu-latest
+    name: Format, lint, and test
+    runs-on: ubuntu-24.04
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
+      - name: Install Rust checking components
+        run: rustup component add --toolchain stable rustfmt clippy
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Run Clippy
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Run unit and integration tests
-        run: cargo test --all-targets
-
-      - name: Run documentation tests
-        run: cargo test --doc
-
-      - name: Build documentation
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         env:
-          RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --no-deps
+          RUSTUP_TOOLCHAIN: stable
+        with:
+          shared-key: rath-stable
+          cache-bin: 'false'
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Check Rust formatting
+        run: |
+          cargo +stable fmt --all -- --check
+          cargo +stable fmt --manifest-path fuzz/Cargo.toml --all -- --check
+      - name: Run strict Clippy
+        run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - name: Run unit and integration tests
+        run: cargo +stable test --locked --all-targets
+      - name: Run documentation tests
+        run: cargo +stable test --locked --doc
+
+  msrv:
+    name: MSRV (1.94)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install MSRV toolchain
+        run: rustup toolchain install 1.94.0 --profile minimal --no-self-update
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          RUSTUP_TOOLCHAIN: '1.94.0'
+        with:
+          shared-key: rath-msrv-1.94
+          cache-bin: 'false'
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Check crate builds on MSRV
+        run: cargo +1.94.0 check --locked --all-targets

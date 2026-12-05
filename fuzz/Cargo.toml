@@ -1,0 +1,46 @@
+[package]
+name = "rath-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+async-trait = "0.1"
+libfuzzer-sys = "0.4"
+rath = { path = ".." }
+serde_json = "1.0"
+tokio = { version = "1", features = ["rt", "sync"] }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "auth_url_generation"
+path = "fuzz_targets/auth_url_generation.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config_validation"
+path = "fuzz_targets/config_validation.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jwks_resolver"
+path = "fuzz_targets/jwks_resolver.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pkce_and_types"
+path = "fuzz_targets/pkce_and_types.rs"
+test = false
+doc = false
+bench = false

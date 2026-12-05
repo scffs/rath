@@ -1,0 +1,2 @@
+additional_cargo_args = ["--locked"]
+additional_cargo_test_args = ["--no-fail-fast"]

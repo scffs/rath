@@ -1,5 +1,10 @@
 # rath
 
+[![CI](https://github.com/scffs/rath/actions/workflows/ci.yml/badge.svg)](https://github.com/scffs/rath/actions/workflows/ci.yml)
+[![Rust coverage](https://github.com/scffs/rath/actions/workflows/rust-coverage.yml/badge.svg)](https://github.com/scffs/rath/actions/workflows/rust-coverage.yml)
+[![RustSec audit](https://github.com/scffs/rath/actions/workflows/rustsec.yml/badge.svg)](https://github.com/scffs/rath/actions/workflows/rustsec.yml)
+[![Rust distribution](https://github.com/scffs/rath/actions/workflows/rust-distribution.yml/badge.svg)](https://github.com/scffs/rath/actions/workflows/rust-distribution.yml)
+
 Async OAuth 2.0 and OIDC login client for Rust (`Rust + OAuth`).
 
 `rath` handles the external OAuth 2.0 / OIDC login protocol layer — authorization URL generation with RFC 7636 PKCE (`S256`), hardened server-to-server token exchange, OIDC ID-token signature verification with single-flight JWKS caching, and normalized identity extraction — while leaving session persistence, CSRF/PKCE/nonce storage, cookies, and user models under your application's control.
@@ -106,15 +111,28 @@ async fn finish_login(
 
 `rath` keeps a compact typed surface (`ProviderConfig`, `ProviderKind`, `AuthorizationStart`, `CallbackCode`) so additional OAuth 2.0 and OIDC providers can be added cleanly behind the same `Rath` facade without coupling application code to upstream protocol quirks.
 
-## Development checks
+## Development
 
-```bash
-cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test --all-targets
-cargo test --doc
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+With [mise](https://mise.jdx.dev/) and [rustup](https://rustup.rs/) installed, run these commands from the checkout. On Windows, use Git Bash.
+
+```sh
+mise trust
+mise install
+mise exec -- just setup
+mise exec -- just check
 ```
+
+`just setup` installs the stable Rust components (`clippy`, `rustfmt`) and configures the repository's Git hooks via `prek` from `.pre-commit-config.yaml`. The `pre-commit` hook checks formatting for Rust changes across the main crate and `fuzz/`, and the `pre-push` hook runs the full local quality gate (`just check`).
+
+Use `mise exec -- just` to list all available recipes:
+
+- `just check` — runs formatting checks, strict Clippy (`-D warnings`), full unit/integration/doc test suites, and rustdoc (`-D warnings`)
+- `just coverage` — writes an HTML coverage report to `target/llvm-cov/html/index.html` (requires `llvm-tools-preview` and `cargo-llvm-cov`)
+- `just miri` — runs Miri under strict isolation on `tests/pure_contracts.rs`
+- `just mutants` — runs `cargo-mutants` mutation testing (also sharded weekly and run on PR diffs in the Robustness workflow)
+- `just audit` — audits `Cargo.lock` and `fuzz/Cargo.lock` with `cargo-audit`
+
+See [`fuzz/README.md`](fuzz/README.md) for running the libFuzzer AddressSanitizer targets locally.
 
 ## License
 
