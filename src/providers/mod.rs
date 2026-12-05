@@ -145,3 +145,50 @@ fn shared_direct_client(slot: &mut Option<reqwest::Client>) -> Result<reqwest::C
   *slot = Some(client.clone());
   Ok(client)
 }
+
+#[cfg(test)]
+mod tests {
+  use super::Provider;
+  use crate::{
+    config::{GithubConfig, ProviderConfig},
+    error::RathError,
+    types::{AuthorizationRequest, AuthorizationStart, CallbackCode, ExchangeRequest},
+  };
+
+  #[tokio::test]
+  async fn mismatched_provider_variant_and_request_return_invalid_flow() {
+    let mut direct_client = None;
+    let github = Provider::from_config(
+      &ProviderConfig::Github(GithubConfig::new("gh-id", "gh-sec")),
+      &mut direct_client,
+    )
+    .expect("github provider builds");
+
+    assert_eq!(
+      github.authorization_url(AuthorizationRequest {
+        start: AuthorizationStart::Telegram,
+        redirect_uri: "https://app.example/cb",
+        state: "st",
+        pkce_verifier: "ver",
+        nonce: "non",
+      }),
+      Err(RathError::InvalidFlow)
+    );
+
+    let telegram_callback = CallbackCode::Telegram {
+      code: "tg-code".into(),
+    };
+    assert_eq!(
+      github
+        .exchange(ExchangeRequest {
+          callback: &telegram_callback,
+          redirect_uri: "https://app.example/cb",
+          state: "st",
+          pkce_verifier: "ver",
+          nonce: "non",
+        })
+        .await,
+      Err(RathError::InvalidFlow)
+    );
+  }
+}

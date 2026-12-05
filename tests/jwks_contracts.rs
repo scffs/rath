@@ -1,0 +1,697 @@
+//! Public-API contract tests for `JwksResolver`, `HttpJwksFetcher`, and `MonotonicClock`.
+
+use std::{
+  collections::VecDeque,
+  sync::{
+    Arc, Mutex as StdMutex,
+    atomic::{AtomicUsize, Ordering},
+  },
+  time::{Duration, Instant},
+};
+
+use async_trait::async_trait;
+use rath::{
+  HttpJwksFetcher, JwksFetch, JwksFetchError, JwksFetcher, JwksResolver, MonotonicClock, RathError,
+  SystemMonotonicClock,
+};
+use serde_json::json;
+use tokio::{
+  io::{AsyncReadExt as _, AsyncWriteExt as _},
+  net::TcpListener,
+  sync::Notify,
+};
+use url::Url;
+
+const RSA_MODULUS: &str = concat!(
+  "wzdDycZtaxRIGVBCu9XF0RCf6E23EAetUSHnZBu_5oynO2pvzTWiAlAZC0WNvsOvj4g054XtYSR7Uksa",
+  "Sd0B8KDf1RwJZsgQQkcEkrsDPtJ6IuobrJ3CvcPrfLUZBmq3SnqLKeZ5CZYxNBa2LrWmhMs09Eg371jh",
+  "tS9uVS7Ho3u5yY32JRakzUMm0OGWbj0ybu9WpwBfQ-7dXWdveTi8tDpl0anHg8sebnNM9QSsm-9SSO2U",
+  "QPJFHgwim25oKIjO4SKWuoyIRhzsEaIOYTul1iapoH2du2iJXOPkkS6m2VYTBUsKJghEjur_2bWwk9cl",
+  "NvRIdd9xy1Zy2lDz5_-WRw",
+);
+
+const DEFAULT_TTL: Duration = Duration::from_hours(1);
+const MAX_TTL: Duration = Duration::from_hours(24);
+const LKG_TTL: Duration = Duration::from_hours(24);
+const FAILURE_BACKOFF: Duration = Duration::from_secs(5);
+
+fn jwks_bytes(kids: &[&str]) -> Vec<u8> {
+  serde_json::to_vec(&json!({
+    "keys": kids.iter().map(|kid| json!({
+      "alg": "RS256",
+      "e": "AQAB",
+      "kid": kid,
+      "kty": "RSA",
+      "n": RSA_MODULUS,
+      "use": "sig",
+    })).collect::<Vec<_>>()
+  }))
+  .expect("JWKS JSON serializes")
+}
+
+struct ManualClock {
+  now: StdMutex<Instant>,
+  reads: AtomicUsize,
+  read_notify: Notify,
+}
+
+impl ManualClock {
+  fn new(start: Instant) -> Self {
+    Self {
+      now: StdMutex::new(start),
+      reads: AtomicUsize::new(0),
+      read_notify: Notify::new(),
+    }
+  }
+
+  fn set(&self, instant: Instant) {
+    *self.now.lock().expect("clock lock") = instant;
+  }
+
+  fn advance(&self, delta: Duration) {
+    let mut guard = self.now.lock().expect("clock lock");
+    *guard += delta;
+  }
+
+  fn reads(&self) -> usize {
+    self.reads.load(Ordering::SeqCst)
+  }
+
+  async fn wait_for_reads(&self, expected: usize) {
+    loop {
+      let notified = self.read_notify.notified();
+      if self.reads() >= expected {
+        return;
+      }
+      notified.await;
+    }
+  }
+}
+
+impl MonotonicClock for ManualClock {
+  fn now(&self) -> Instant {
+    let value = *self.now.lock().expect("clock lock");
+    self.reads.fetch_add(1, Ordering::SeqCst);
+    self.read_notify.notify_one();
+    value
+  }
+}
+
+struct ScriptedFetcher {
+  responses: StdMutex<VecDeque<Result<JwksFetch, JwksFetchError>>>,
+  seen_etags: StdMutex<Vec<Option<String>>>,
+  calls: AtomicUsize,
+}
+
+impl ScriptedFetcher {
+  fn new(responses: Vec<Result<JwksFetch, JwksFetchError>>) -> Self {
+    Self {
+      responses: StdMutex::new(responses.into()),
+      seen_etags: StdMutex::new(Vec::new()),
+      calls: AtomicUsize::new(0),
+    }
+  }
+
+  fn call_count(&self) -> usize {
+    self.calls.load(Ordering::SeqCst)
+  }
+
+  fn etags(&self) -> Vec<Option<String>> {
+    self.seen_etags.lock().expect("etags lock").clone()
+  }
+}
+
+#[async_trait]
+impl JwksFetcher for ScriptedFetcher {
+  async fn fetch(&self, etag: Option<String>) -> Result<JwksFetch, JwksFetchError> {
+    self.calls.fetch_add(1, Ordering::SeqCst);
+    self.seen_etags.lock().expect("etags lock").push(etag);
+    self
+      .responses
+      .lock()
+      .expect("responses lock")
+      .pop_front()
+      .expect("scripted JWKS response must exist")
+  }
+}
+
+struct BarrierFetcher {
+  calls: AtomicUsize,
+  started: Notify,
+  release: Notify,
+  responses: StdMutex<VecDeque<Result<JwksFetch, JwksFetchError>>>,
+  block_on_call: usize,
+}
+
+impl BarrierFetcher {
+  fn new(block_on_call: usize, responses: Vec<Result<JwksFetch, JwksFetchError>>) -> Self {
+    Self {
+      calls: AtomicUsize::new(0),
+      started: Notify::new(),
+      release: Notify::new(),
+      responses: StdMutex::new(responses.into()),
+      block_on_call,
+    }
+  }
+
+  fn call_count(&self) -> usize {
+    self.calls.load(Ordering::SeqCst)
+  }
+}
+
+#[async_trait]
+impl JwksFetcher for BarrierFetcher {
+  async fn fetch(&self, _etag: Option<String>) -> Result<JwksFetch, JwksFetchError> {
+    let call_idx = self.calls.fetch_add(1, Ordering::SeqCst);
+    if call_idx == self.block_on_call {
+      self.started.notify_one();
+      self.release.notified().await;
+    }
+    self
+      .responses
+      .lock()
+      .expect("barrier responses lock")
+      .pop_front()
+      .expect("barrier JWKS response must exist")
+  }
+}
+
+#[test]
+fn system_monotonic_clock_is_non_decreasing() {
+  let clock = SystemMonotonicClock;
+  let first = clock.now();
+  let second = clock.now();
+  assert!(second >= first);
+}
+
+#[tokio::test]
+async fn default_ttl_and_max_age_clamping_bound_cache_freshness() {
+  let t0 = Instant::now();
+  let clock = Arc::new(ManualClock::new(t0));
+  let fetcher = Arc::new(ScriptedFetcher::new(vec![
+    // max_age: None -> defaults to 1h
+    Ok(JwksFetch::Modified {
+      encoded: jwks_bytes(&["k1"]),
+      max_age: None,
+      etag: Some("\"e1\"".into()),
+    }),
+    // max_age: 48h -> clamped to 24h
+    Ok(JwksFetch::Modified {
+      encoded: jwks_bytes(&["k1"]),
+      max_age: Some(Duration::from_hours(48)),
+      etag: Some("\"e2\"".into()),
+    }),
+    // Refetch after clamped 24h TTL expires
+    Ok(JwksFetch::Modified {
+      encoded: jwks_bytes(&["k1"]),
+      max_age: Some(Duration::from_secs(10)),
+      etag: Some("\"e3\"".into()),
+    }),
+  ]));
+  let resolver = JwksResolver::with_clock(fetcher.clone(), clock.clone());
+
+  resolver.resolve("k1").await.expect("cold fetch loads k1");
+  assert_eq!(fetcher.call_count(), 1);
+
+  clock.set(t0 + Duration::from_secs(3599));
+  resolver.resolve("k1").await.expect("still fresh before 1h");
+  assert_eq!(fetcher.call_count(), 1);
+
+  clock.set(t0 + DEFAULT_TTL);
+  resolver
+    .resolve("k1")
+    .await
+    .expect("refreshes at default 1h boundary");
+  assert_eq!(fetcher.call_count(), 2);
+
+  let t1 = t0 + DEFAULT_TTL;
+  clock.set(t1 + Duration::from_secs(24 * 3600 - 1));
+  resolver
+    .resolve("k1")
+    .await
+    .expect("clamped 24h entry stays fresh until 24h - 1s");
+  assert_eq!(fetcher.call_count(), 2);
+
+  clock.set(t1 + MAX_TTL);
+  resolver
+    .resolve("k1")
+    .await
+    .expect("clamped 24h entry expires at 24h despite 48h header");
+  assert_eq!(fetcher.call_count(), 3);
+}
+
+#[tokio::test]
+async fn etag_revalidation_preserves_and_replaces_etags_and_rejects_cold_304() {
+  let t0 = Instant::now();
+  let clock = Arc::new(ManualClock::new(t0));
+  let fetcher = Arc::new(ScriptedFetcher::new(vec![
+    Ok(JwksFetch::Modified {
+      encoded: jwks_bytes(&["k1"]),
+      max_age: Some(Duration::from_secs(10)),
+      etag: Some("\"v1\"".into()),
+    }),
+    // 304 with replacement ETag updates stored ETag
+    Ok(JwksFetch::NotModified {
+      max_age: Some(Duration::from_secs(20)),
+      etag: Some("\"v2\"".into()),
+    }),
+    // 304 with etag: None keeps previous "v2"
+    Ok(JwksFetch::NotModified {
+      max_age: Some(Duration::from_secs(10)),
+      etag: None,
+    }),
+    Ok(JwksFetch::Modified {
+      encoded: jwks_bytes(&["k1"]),
+      max_age: Some(Duration::from_secs(60)),
+      etag: Some("\"v3\"".into()),
+    }),
+  ]));
+  let resolver = JwksResolver::with_clock(fetcher.clone(), clock.clone());
+
+  resolver.resolve("k1").await.expect("cold fetch");
+  clock.advance(Duration::from_secs(10));
+  resolver
+    .resolve("k1")
+    .await
+    .expect("304 with replacement etag");
+
+  // Still fresh within 20s TTL from 304
+  clock.advance(Duration::from_secs(19));
+  resolver.resolve("k1").await.expect("304 ttl hit");
+  assert_eq!(fetcher.call_count(), 2);
+
+  clock.advance(Duration::from_secs(1));
+  resolver.resolve("k1").await.expect("304 without etag");
+  clock.advance(Duration::from_secs(10));
+  resolver
+    .resolve("k1")
+    .await
+    .expect("subsequent request still sends v2");
+
+  assert_eq!(
+    fetcher.etags(),
+    vec![
+      None,
+      Some("\"v1\"".into()),
+      Some("\"v2\"".into()),
+      Some("\"v2\"".into()),
+    ]
+  );
+
+  // Cold cache 304 Not Modified must fail as InvalidProviderResponse
+  let cold_304_resolver = JwksResolver::with_clock(
+    Arc::new(ScriptedFetcher::new(vec![Ok(JwksFetch::NotModified {
+      max_age: Some(Duration::from_secs(60)),
+      etag: Some("\"cold\"".into()),
+    })])),
+    Arc::new(ManualClock::new(t0)),
+  );
+  assert_eq!(
+    cold_304_resolver.resolve("k1").await.err(),
+    Some(RathError::InvalidProviderResponse)
+  );
+}
+
+#[tokio::test]
+async fn single_flight_coalesces_cold_fetch_into_fresh_cache_hit_for_waiters() {
+  let t0 = Instant::now();
+  let clock = Arc::new(ManualClock::new(t0));
+  let fetcher = Arc::new(BarrierFetcher::new(
+    0,
+    vec![Ok(JwksFetch::Modified {
+      encoded: jwks_bytes(&["k1"]),
+      max_age: Some(Duration::from_secs(60)),
+      etag: Some("\"v1\"".into()),
+    })],
+  ));
+  let resolver = Arc::new(JwksResolver::with_clock(fetcher.clone(), clock.clone()));
+
+  let first = tokio::spawn({
+    let resolver = resolver.clone();
+    async move { resolver.resolve("k1").await }
+  });
+  fetcher.started.notified().await;
+
+  let reads_before_second = clock.reads();
+  let second = tokio::spawn({
+    let resolver = resolver.clone();
+    async move { resolver.resolve("k1").await }
+  });
+  // Wait until the second caller has passed the fast-path fresh_lookup check
+  // (2 clock reads: started_at + fast-path check) and is waiting on refresh lock.
+  clock.wait_for_reads(reads_before_second + 2).await;
+
+  fetcher.release.notify_one();
+
+  first.await.expect("first task").expect("first resolves k1");
+  second
+    .await
+    .expect("second task")
+    .expect("second resolves k1 via fresh_lookup inside lock");
+  assert_eq!(fetcher.call_count(), 1);
+}
+
+#[tokio::test]
+async fn unknown_kid_forces_refresh_and_backoff_throttles_failed_retries() {
+  let t0 = Instant::now();
+  let clock = Arc::new(ManualClock::new(t0));
+  let fetcher = Arc::new(ScriptedFetcher::new(vec![
+    Ok(JwksFetch::Modified {
+      encoded: jwks_bytes(&["k1"]),
+      max_age: Some(Duration::from_secs(300)),
+      etag: Some("\"v1\"".into()),
+    }),
+    // Key rotation introduces k2 while k1 cache is still fresh
+    Ok(JwksFetch::Modified {
+      encoded: jwks_bytes(&["k1", "k2"]),
+      max_age: Some(Duration::from_secs(300)),
+      etag: Some("\"v2\"".into()),
+    }),
+    // Still-unknown k3 triggers one refresh that fails with Unavailable
+    Err(JwksFetchError::Unavailable),
+    // After backoff expires, refresh succeeds without k3 -> InvalidIdentity
+    Ok(JwksFetch::Modified {
+      encoded: jwks_bytes(&["k1", "k2"]),
+      max_age: Some(Duration::from_secs(300)),
+      etag: Some("\"v2\"".into()),
+    }),
+  ]));
+  let resolver = JwksResolver::with_clock(fetcher.clone(), clock.clone());
+
+  resolver.resolve("k1").await.expect("k1 loads");
+  clock.advance(Duration::from_secs(1));
+  resolver.resolve("k2").await.expect("k2 triggers rotation");
+  assert_eq!(fetcher.call_count(), 2);
+
+  clock.advance(Duration::from_secs(1));
+  assert_eq!(
+    resolver.resolve("k3").await.err(),
+    Some(RathError::ProviderUnavailable)
+  );
+  assert_eq!(fetcher.call_count(), 3);
+
+  // Within 5s backoff window, repeated unknown kid does NOT refetch
+  clock.advance(Duration::from_secs(4));
+  assert_eq!(
+    resolver.resolve("k3").await.err(),
+    Some(RathError::ProviderUnavailable)
+  );
+  assert_eq!(fetcher.call_count(), 3);
+
+  // Known fresh key k1 still resolves immediately without hitting fetcher
+  resolver
+    .resolve("k1")
+    .await
+    .expect("fresh k1 remains available during backoff");
+  assert_eq!(fetcher.call_count(), 3);
+
+  // Once backoff expires, fetcher retries and returns InvalidIdentity for k3
+  clock.advance(Duration::from_secs(1));
+  assert_eq!(
+    resolver.resolve("k3").await.err(),
+    Some(RathError::InvalidIdentity)
+  );
+  assert_eq!(fetcher.call_count(), 4);
+}
+
+#[tokio::test]
+async fn last_known_good_applies_only_to_unavailable_and_expires_after_24h() {
+  let t0 = Instant::now();
+  let clock = Arc::new(ManualClock::new(t0));
+  let fetcher = Arc::new(ScriptedFetcher::new(vec![
+    Ok(JwksFetch::Modified {
+      encoded: jwks_bytes(&["k1"]),
+      max_age: Some(Duration::from_secs(60)),
+      etag: Some("\"v1\"".into()),
+    }),
+    // InvalidResponse must NOT fall back to LKG
+    Err(JwksFetchError::InvalidResponse),
+    // Unavailable within LKG window falls back to k1
+    Err(JwksFetchError::Unavailable),
+    // Unavailable after LKG deadline fails with ProviderUnavailable
+    Err(JwksFetchError::Unavailable),
+  ]));
+  let resolver = JwksResolver::with_clock(fetcher.clone(), clock.clone());
+
+  resolver.resolve("k1").await.expect("cold fetch");
+
+  clock.set(t0 + Duration::from_secs(60));
+  assert_eq!(
+    resolver.resolve("k1").await.err(),
+    Some(RathError::InvalidProviderResponse)
+  );
+
+  clock.advance(FAILURE_BACKOFF);
+  resolver
+    .resolve("k1")
+    .await
+    .expect("Unavailable falls back to LKG within 24h");
+  // Unknown kid cannot use k1 as LKG
+  assert_eq!(
+    resolver.resolve("other").await.err(),
+    Some(RathError::ProviderUnavailable)
+  );
+
+  // Exact boundary (ttl + 24h) still valid; +1s expires
+  clock.set(t0 + Duration::from_secs(60) + LKG_TTL + Duration::from_secs(1));
+  assert_eq!(
+    resolver.resolve("k1").await.err(),
+    Some(RathError::ProviderUnavailable)
+  );
+  assert_eq!(fetcher.call_count(), 4);
+}
+
+#[tokio::test]
+async fn jwks_parser_handles_missing_kids_malformed_entries_and_policy_filters() {
+  let mixed_payload = serde_json::to_vec(&json!({
+    "keys": [
+      // Missing kid and empty kid are silently skipped
+      { "alg": "RS256", "e": "AQAB", "kty": "RSA", "n": RSA_MODULUS, "use": "sig" },
+      { "alg": "RS256", "e": "AQAB", "kid": "", "kty": "RSA", "n": RSA_MODULUS, "use": "sig" },
+      // Valid RSA key with explicit verify key_ops
+      { "alg": "RS256", "e": "AQAB", "kid": "valid-ops", "kty": "RSA", "n": RSA_MODULUS, "key_ops": ["verify"] },
+      // Valid RSA key with omitted optional alg/use/key_ops
+      { "e": "AQAB", "kid": "valid-minimal", "kty": "RSA", "n": RSA_MODULUS },
+      // Malformed JWK schema (key_ops must be an array) -> InvalidProviderResponse only for that kid
+      { "kid": "bad-schema", "kty": "RSA", "key_ops": "not-an-array" },
+      // Malformed RSA base64 modulus -> InvalidProviderResponse only for that kid
+      { "alg": "RS256", "e": "AQAB", "kid": "bad-modulus", "kty": "RSA", "n": "not!base64", "use": "sig" },
+      // Disallowed algorithm / use / ops / kty -> InvalidIdentity only for those kids
+      { "alg": "RS512", "e": "AQAB", "kid": "wrong-alg", "kty": "RSA", "n": RSA_MODULUS, "use": "sig" },
+      { "alg": "RS256", "e": "AQAB", "kid": "wrong-use", "kty": "RSA", "n": RSA_MODULUS, "use": "enc" },
+      { "alg": "RS256", "e": "AQAB", "kid": "wrong-ops", "kty": "RSA", "n": RSA_MODULUS, "key_ops": ["sign"] },
+      { "alg": "RS256", "e": "AQAB", "kid": "empty-ops", "kty": "RSA", "n": RSA_MODULUS, "key_ops": [] },
+      { "alg": "RS256", "crv": "P-256", "kid": "ec-key", "kty": "EC", "x": "AA", "y": "AA" },
+    ]
+  }))
+  .expect("mixed JWKS serializes");
+
+  let fetcher = Arc::new(ScriptedFetcher::new(vec![Ok(JwksFetch::Modified {
+    encoded: mixed_payload,
+    max_age: Some(Duration::from_secs(300)),
+    etag: None,
+  })]));
+  let resolver =
+    JwksResolver::with_clock(fetcher.clone(), Arc::new(ManualClock::new(Instant::now())));
+
+  resolver
+    .resolve("valid-ops")
+    .await
+    .expect("valid RSA verify key resolves");
+  resolver
+    .resolve("valid-minimal")
+    .await
+    .expect("minimal RSA key resolves");
+
+  for bad_provider_kid in ["bad-schema", "bad-modulus"] {
+    assert_eq!(
+      resolver.resolve(bad_provider_kid).await.err(),
+      Some(RathError::InvalidProviderResponse),
+      "{bad_provider_kid}"
+    );
+  }
+  for disallowed_kid in ["wrong-alg", "wrong-use", "wrong-ops", "empty-ops", "ec-key"] {
+    assert_eq!(
+      resolver.resolve(disallowed_kid).await.err(),
+      Some(RathError::InvalidIdentity),
+      "{disallowed_kid}"
+    );
+  }
+  // All lookups above (both valid and rejected) were served from the single cached document
+  assert_eq!(fetcher.call_count(), 1);
+
+  // Duplicate kid rejects the entire JWKS document
+  let dup_resolver = JwksResolver::with_clock(
+    Arc::new(ScriptedFetcher::new(vec![Ok(JwksFetch::Modified {
+      encoded: jwks_bytes(&["dup", "dup"]),
+      max_age: Some(Duration::from_secs(60)),
+      etag: None,
+    })])),
+    Arc::new(ManualClock::new(Instant::now())),
+  );
+  assert_eq!(
+    dup_resolver.resolve("dup").await.err(),
+    Some(RathError::InvalidProviderResponse)
+  );
+}
+
+async fn spawn_raw_jwks_server(
+  responses: Vec<Vec<u8>>,
+) -> (
+  std::net::SocketAddr,
+  Arc<StdMutex<Vec<String>>>,
+  tokio::task::JoinHandle<()>,
+) {
+  let listener = TcpListener::bind("127.0.0.1:0")
+    .await
+    .expect("bind loopback listener");
+  let addr = listener.local_addr().expect("listener addr");
+  let seen = Arc::new(StdMutex::new(Vec::<String>::new()));
+  let seen_task = Arc::clone(&seen);
+
+  let handle = tokio::spawn(async move {
+    for reply in responses {
+      let Ok((mut stream, _)) = listener.accept().await else {
+        break;
+      };
+      let mut buf = [0_u8; 2048];
+      let read = stream.read(&mut buf).await.unwrap_or(0);
+      seen_task
+        .lock()
+        .expect("requests lock")
+        .push(String::from_utf8_lossy(&buf[..read]).into_owned());
+      let _ = stream.write_all(&reply).await;
+    }
+  });
+
+  (addr, seen, handle)
+}
+
+#[tokio::test]
+async fn http_jwks_fetcher_handles_conditional_headers_and_status_errors() {
+  let valid_body = jwks_bytes(&["k1"]);
+  let (addr, seen_requests, server) = spawn_raw_jwks_server(vec![
+    [
+      format!(
+        "HTTP/1.1 200 OK\r\nCache-Control: public, MAX-AGE=\"120\"\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        valid_body.len()
+      )
+      .into_bytes(),
+      valid_body.clone(),
+    ]
+    .concat(),
+    [
+      b"HTTP/1.1 200 OK\r\nCache-Control: max-age=\xff\xfe\r\nContent-Length: ".to_vec(),
+      valid_body.len().to_string().into_bytes(),
+      b"\r\nConnection: close\r\n\r\n".to_vec(),
+      valid_body,
+    ]
+    .concat(),
+    b"HTTP/1.1 304 Not Modified\r\nCache-Control: max-age=45\r\nETag: \"v2\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+    b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+  ])
+  .await;
+
+  let fetcher = HttpJwksFetcher::new(
+    reqwest::Client::new(),
+    Url::parse(&format!("http://{addr}/.well-known/jwks.json")).expect("valid URL"),
+  );
+
+  let first = fetcher.fetch(None).await.expect("first fetch succeeds");
+  assert!(matches!(
+    first,
+    JwksFetch::Modified {
+      max_age: Some(d),
+      etag: Some(ref tag),
+      ..
+    } if d == Duration::from_secs(120) && tag == "\"v1\""
+  ));
+
+  let non_utf8 = fetcher
+    .fetch(None)
+    .await
+    .expect("non-utf8 cache-control falls back safely");
+  assert!(matches!(
+    non_utf8,
+    JwksFetch::Modified { max_age: None, .. }
+  ));
+
+  let not_mod = fetcher
+    .fetch(Some("\"v1\"".into()))
+    .await
+    .expect("304 succeeds");
+  assert!(matches!(
+    not_mod,
+    JwksFetch::NotModified {
+      max_age: Some(d),
+      etag: Some(ref tag),
+    } if d == Duration::from_secs(45) && tag == "\"v2\""
+  ));
+
+  assert_eq!(
+    fetcher.fetch(None).await.err(),
+    Some(JwksFetchError::Unavailable)
+  );
+  assert_eq!(
+    fetcher.fetch(None).await.err(),
+    Some(JwksFetchError::Unavailable)
+  );
+  assert_eq!(
+    fetcher.fetch(None).await.err(),
+    Some(JwksFetchError::InvalidResponse)
+  );
+
+  server.await.expect("server completes");
+
+  let captured = seen_requests.lock().expect("requests lock");
+  assert!(
+    captured[2]
+      .to_ascii_lowercase()
+      .contains("if-none-match: \"v1\"")
+  );
+}
+
+#[tokio::test]
+async fn http_jwks_fetcher_rejects_oversized_truncated_and_unreachable_responses() {
+  let (addr, _, server) = spawn_raw_jwks_server(vec![
+    format!(
+      "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+      257 * 1024,
+      "x".repeat(257 * 1024)
+    )
+    .into_bytes(),
+    b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\npart".to_vec(),
+  ])
+  .await;
+
+  let fetcher = HttpJwksFetcher::new(
+    reqwest::Client::new(),
+    Url::parse(&format!("http://{addr}/.well-known/jwks.json")).expect("valid URL"),
+  );
+
+  assert_eq!(
+    fetcher.fetch(None).await.err(),
+    Some(JwksFetchError::InvalidResponse)
+  );
+  assert_eq!(
+    fetcher.fetch(None).await.err(),
+    Some(JwksFetchError::Unavailable)
+  );
+  server.await.expect("server completes");
+
+  let closed = TcpListener::bind("127.0.0.1:0")
+    .await
+    .expect("bind ephemeral port");
+  let closed_addr = closed.local_addr().expect("ephemeral addr");
+  drop(closed);
+  let dead_fetcher = HttpJwksFetcher::new(
+    reqwest::Client::new(),
+    Url::parse(&format!("http://{closed_addr}/jwks.json")).expect("valid URL"),
+  );
+  assert_eq!(
+    dead_fetcher.fetch(None).await.err(),
+    Some(JwksFetchError::Unavailable)
+  );
+}

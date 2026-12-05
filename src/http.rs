@@ -635,4 +635,101 @@ mod tests {
       Err(ResponseBodyError::TooLarge)
     ));
   }
+
+  #[tokio::test]
+  async fn response_body_and_transport_timeouts_classify_as_unavailable() {
+    use std::{sync::Arc, time::Duration};
+
+    use tokio::sync::Notify;
+
+    use super::{exchange_token, fetch_user_info_json};
+    use crate::types::ProviderKind;
+
+    assert_eq!(ResponseBodyError::TooLarge.category(), "too_large");
+    assert!(!ResponseBodyError::TooLarge.is_timeout());
+    assert_eq!(
+      ResponseBodyError::TooLarge.rath_error(),
+      RathError::InvalidProviderResponse
+    );
+
+    let done = Arc::new(Notify::new());
+
+    let stalled_headers = TcpListener::bind("127.0.0.1:0")
+      .await
+      .expect("bind stalled-headers listener");
+    let stalled_headers_addr = stalled_headers.local_addr().expect("listener addr");
+    let headers_server = tokio::spawn({
+      let done = Arc::clone(&done);
+      async move {
+        for _ in 0..2 {
+          if let Ok((mut socket, _)) = stalled_headers.accept().await {
+            let done = Arc::clone(&done);
+            tokio::spawn(async move {
+              read_request(&mut socket).await;
+              done.notified().await;
+            });
+          }
+        }
+      }
+    });
+
+    let stalled_body = TcpListener::bind("127.0.0.1:0")
+      .await
+      .expect("bind stalled-body listener");
+    let stalled_body_addr = stalled_body.local_addr().expect("listener addr");
+    let body_server = tokio::spawn({
+      let done = Arc::clone(&done);
+      async move {
+        if let Ok((mut socket, _)) = stalled_body.accept().await {
+          read_request(&mut socket).await;
+          let _ = socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhello")
+            .await;
+          done.notified().await;
+        }
+      }
+    });
+
+    let client = reqwest::Client::builder()
+      .timeout(Duration::from_millis(50))
+      .build()
+      .expect("short-timeout client builds");
+
+    assert_eq!(
+      exchange_token(
+        ProviderKind::Github,
+        client.post(format!("http://{stalled_headers_addr}/token")),
+      )
+      .await,
+      Err(RathError::ProviderUnavailable)
+    );
+    assert_eq!(
+      fetch_user_info_json(
+        ProviderKind::Github,
+        client.get(format!("http://{stalled_headers_addr}/user")),
+      )
+      .await,
+      Err(RathError::ProviderUnavailable)
+    );
+
+    let slow_body_client = reqwest::Client::builder()
+      .read_timeout(Duration::from_millis(50))
+      .build()
+      .expect("short-read-timeout client builds");
+    let resp = slow_body_client
+      .get(format!("http://{stalled_body_addr}/slow-body"))
+      .send()
+      .await
+      .expect("headers arrive immediately");
+    let err = read_response_body(resp, 1024)
+      .await
+      .expect_err("stalled body must time out");
+    assert_eq!(err.category(), "read_failed");
+    assert!(err.is_timeout());
+    assert_eq!(err.rath_error(), RathError::ProviderUnavailable);
+
+    done.notify_waiters();
+    headers_server.await.expect("headers server finishes");
+    body_server.await.expect("body server finishes");
+  }
 }
