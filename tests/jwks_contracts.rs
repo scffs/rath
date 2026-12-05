@@ -11,6 +11,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use jsonwebtoken::Algorithm;
 use rath::{
   HttpJwksFetcher, JwksFetch, JwksFetchError, JwksFetcher, JwksResolver, MonotonicClock, RathError,
   SystemMonotonicClock,
@@ -30,6 +31,9 @@ const RSA_MODULUS: &str = concat!(
   "QPJFHgwim25oKIjO4SKWuoyIRhzsEaIOYTul1iapoH2du2iJXOPkkS6m2VYTBUsKJghEjur_2bWwk9cl",
   "NvRIdd9xy1Zy2lDz5_-WRw",
 );
+const P256_X: &str = "N96-5OT0hoSBIsAwcMRp-u5w9ptGY8rt7BeH7mUwOKM";
+const P256_Y: &str = "97KynGDvZvL--RimDNZfjG5grYlDIfqpvgSccGTNJ-I";
+const ED25519_X: &str = "oFJsjwxi2ZWhuBPFLmyh9ij7fbs9DILIIchhIQjmsPE";
 
 const DEFAULT_TTL: Duration = Duration::from_hours(1);
 const MAX_TTL: Duration = Duration::from_hours(24);
@@ -694,5 +698,169 @@ async fn http_jwks_fetcher_rejects_oversized_truncated_and_unreachable_responses
   assert_eq!(
     dead_fetcher.fetch(None).await.err(),
     Some(JwksFetchError::Unavailable)
+  );
+}
+
+fn multi_alg_jwks_payload() -> Vec<u8> {
+  serde_json::to_vec(&json!({
+    "keys": [
+      { "alg": "RS256", "e": "AQAB", "kid": "oidc-1", "kty": "RSA", "n": RSA_MODULUS, "key_ops": ["verify"], "ext": true },
+      { "alg": "ES256", "crv": "P-256", "kid": "oidc-es256-1", "kty": "EC", "x": P256_X, "y": P256_Y, "key_ops": ["verify"], "ext": true },
+      { "alg": "EdDSA", "crv": "Ed25519", "kid": "oidc-eddsa-1", "kty": "OKP", "x": ED25519_X, "key_ops": ["verify"], "ext": true },
+      { "alg": "ES256K", "crv": "secp256k1", "kid": "oidc-es256k-1", "kty": "EC", "x": P256_X, "y": P256_Y, "key_ops": ["verify"], "ext": true },
+      { "crv": "P-256", "kid": "es256-no-alg", "kty": "EC", "x": P256_X, "y": P256_Y },
+      { "crv": "Ed25519", "kid": "eddsa-no-alg", "kty": "OKP", "x": ED25519_X },
+      { "alg": "ES256", "crv": "P-256", "kid": "bad-ec-len", "kty": "EC", "x": "AA", "y": "AA" },
+      { "alg": "EdDSA", "crv": "Ed25519", "kid": "bad-ed-len", "kty": "OKP", "x": "AA" },
+      { "alg": "ES384", "crv": "P-384", "kid": "p384-key", "kty": "EC", "x": P256_X, "y": P256_Y },
+      null,
+      123,
+      { "kid": 999, "kty": "RSA" }
+    ]
+  }))
+  .expect("multi-alg JWKS serializes")
+}
+
+#[tokio::test]
+async fn jwks_resolver_supports_rs256_es256_eddsa_and_ignores_es256k() {
+  let fetcher = Arc::new(ScriptedFetcher::new(vec![Ok(JwksFetch::Modified {
+    encoded: multi_alg_jwks_payload(),
+    max_age: Some(Duration::from_secs(60)),
+    etag: Some("\"multi\"".into()),
+  })]));
+  let resolver =
+    JwksResolver::with_clock(fetcher.clone(), Arc::new(ManualClock::new(Instant::now())));
+
+  let rsa_a = resolver
+    .resolve_for_algorithm("oidc-1", Algorithm::RS256)
+    .await
+    .expect("RS256 resolves");
+  let rsa_b = resolver.resolve("oidc-1").await.expect("cached RS256 hit");
+  assert!(Arc::ptr_eq(&rsa_a, &rsa_b));
+
+  resolver
+    .resolve_for_algorithm("oidc-es256-1", Algorithm::ES256)
+    .await
+    .expect("ES256 resolves");
+  resolver
+    .resolve_for_algorithm("es256-no-alg", Algorithm::ES256)
+    .await
+    .expect("ES256 without explicit alg resolves");
+  resolver
+    .resolve_for_algorithm("oidc-eddsa-1", Algorithm::EdDSA)
+    .await
+    .expect("EdDSA resolves");
+  resolver
+    .resolve_for_algorithm("eddsa-no-alg", Algorithm::EdDSA)
+    .await
+    .expect("EdDSA without explicit alg resolves");
+  assert_eq!(fetcher.call_count(), 1);
+}
+
+#[tokio::test]
+async fn jwks_resolver_pins_algorithms_on_fresh_and_lkg_lookups() {
+  let t0 = Instant::now();
+  let clock = Arc::new(ManualClock::new(t0));
+  let fetcher = Arc::new(ScriptedFetcher::new(vec![
+    Ok(JwksFetch::Modified {
+      encoded: multi_alg_jwks_payload(),
+      max_age: Some(Duration::from_secs(60)),
+      etag: Some("\"multi\"".into()),
+    }),
+    Err(JwksFetchError::Unavailable),
+  ]));
+  let resolver = JwksResolver::with_clock(fetcher.clone(), clock.clone());
+
+  // Unsupported algorithm fails immediately without fetching
+  assert_eq!(
+    resolver
+      .resolve_for_algorithm("oidc-1", Algorithm::HS256)
+      .await
+      .err(),
+    Some(RathError::InvalidIdentity)
+  );
+  assert_eq!(fetcher.call_count(), 0);
+
+  // Load cache, then verify rejected keys and cross-algorithm rejections do not refetch
+  assert_eq!(
+    resolver
+      .resolve_for_algorithm("oidc-es256k-1", Algorithm::ES256)
+      .await
+      .err(),
+    Some(RathError::InvalidIdentity)
+  );
+  assert_eq!(
+    resolver.resolve("p384-key").await.err(),
+    Some(RathError::InvalidIdentity)
+  );
+  assert_eq!(
+    resolver
+      .resolve_for_algorithm("oidc-es256-1", Algorithm::RS256)
+      .await
+      .err(),
+    Some(RathError::InvalidIdentity)
+  );
+  assert_eq!(
+    resolver
+      .resolve_for_algorithm("bad-ec-len", Algorithm::ES256)
+      .await
+      .err(),
+    Some(RathError::InvalidProviderResponse)
+  );
+  assert_eq!(
+    resolver
+      .resolve_for_algorithm("bad-ed-len", Algorithm::EdDSA)
+      .await
+      .err(),
+    Some(RathError::InvalidProviderResponse)
+  );
+  assert_eq!(fetcher.call_count(), 1);
+
+  // During a temporary outage, LKG respects algorithm pinning
+  clock.advance(Duration::from_secs(60));
+  resolver
+    .resolve_for_algorithm("oidc-es256-1", Algorithm::ES256)
+    .await
+    .expect("matching algorithm uses LKG key");
+  assert_eq!(
+    resolver
+      .resolve_for_algorithm("oidc-es256-1", Algorithm::RS256)
+      .await
+      .err(),
+    Some(RathError::ProviderUnavailable)
+  );
+  assert_eq!(fetcher.call_count(), 2);
+}
+
+#[tokio::test]
+async fn jwks_raw_value_parser_handles_escaped_strings_and_detects_escaped_duplicate_kids() {
+  let escaped_valid = format!(
+    r#"{{"keys":[{{"alg":"RS256","e":"AQAB","kid":"esc\u0031","kty":"RSA","n":"{RSA_MODULUS}","use":"si\u0067"}}]}}"#
+  );
+  let resolver = JwksResolver::new(Arc::new(ScriptedFetcher::new(vec![Ok(
+    JwksFetch::Modified {
+      encoded: escaped_valid.into_bytes(),
+      max_age: Some(Duration::from_secs(60)),
+      etag: None,
+    },
+  )])));
+  resolver
+    .resolve_for_algorithm("esc1", Algorithm::RS256)
+    .await
+    .expect("JSON-escaped kid and use unescape cleanly");
+
+  let escaped_dup = format!(
+    r#"{{"keys":[{{"alg":"RS256","e":"AQAB","kid":"k1","kty":"RSA","n":"{RSA_MODULUS}"}},{{"alg":"RS256","e":"AQAB","kid":"k\u0031","kty":"RSA","n":"{RSA_MODULUS}"}}]}}"#
+  );
+  let dup_resolver = JwksResolver::new(Arc::new(ScriptedFetcher::new(vec![Ok(
+    JwksFetch::Modified {
+      encoded: escaped_dup.into_bytes(),
+      max_age: Some(Duration::from_secs(60)),
+      etag: None,
+    },
+  )])));
+  assert_eq!(
+    dup_resolver.resolve("k1").await.err(),
+    Some(RathError::InvalidProviderResponse)
   );
 }

@@ -1,20 +1,18 @@
 //! Single-flight JWKS caching, `ETag` revalidation, bounded last-known-good fallback,
-//! and pinned RS256 key validation for OIDC ID token verification.
+//! and algorithm-pinned `RS256`, `ES256`, and `EdDSA` key validation for OIDC ID token verification.
 
 use std::{
-  collections::{HashMap, HashSet},
+  borrow::Cow,
+  collections::HashMap,
   sync::Arc,
   time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
-use jsonwebtoken::{
-  DecodingKey,
-  jwk::{AlgorithmParameters, Jwk, KeyAlgorithm, KeyOperations, PublicKeyUse},
-};
+use jsonwebtoken::{Algorithm, DecodingKey};
 use reqwest::{Client, StatusCode, header};
 use serde::Deserialize;
-use serde_json::Value as JsonValue;
+use serde_json::value::RawValue;
 use tokio::sync::Mutex;
 use tracing::warn;
 use url::Url;
@@ -28,6 +26,9 @@ const DEFAULT_JWKS_TTL: Duration = Duration::from_hours(1);
 const MAX_JWKS_TTL: Duration = Duration::from_hours(24);
 const LAST_KNOWN_GOOD_TTL: Duration = Duration::from_hours(24);
 const JWKS_REFRESH_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
+const P256_UNCOMPRESSED_POINT_BYTES: usize = 65;
+const ED25519_PUBLIC_KEY_BYTES: usize = 32;
+const B64URL_32_BYTE_UNPADDED_LEN: usize = 43;
 
 /// Monotonic time source used by [`JwksResolver`] for TTL and backoff decisions.
 pub trait MonotonicClock: Send + Sync {
@@ -151,7 +152,7 @@ impl JwksFetcher for HttpJwksFetcher {
 }
 
 /// Caching, single-flight JWKS resolver supporting `ETag` revalidation, failure backoff,
-/// and bounded last-known-good key fallback.
+/// algorithm-pinned key lookup, and bounded last-known-good key fallback.
 pub struct JwksResolver {
   fetcher: Arc<dyn JwksFetcher>,
   clock: Arc<dyn MonotonicClock>,
@@ -177,30 +178,55 @@ impl JwksResolver {
     }
   }
 
-  /// Resolves the pinned RS256 [`DecodingKey`] for `key_id`, refreshing from upstream when needed.
+  /// Resolves the cached [`DecodingKey`] for `key_id` across supported signing algorithms
+  /// (`RS256`, `ES256`, `EdDSA`), refreshing from upstream when needed.
   ///
   /// # Errors
   /// Returns [`RathError::InvalidIdentity`] for unknown/disallowed keys,
   /// [`RathError::InvalidProviderResponse`] for malformed JWKS payloads, or
   /// [`RathError::ProviderUnavailable`] when upstream is unreachable with no valid cached key.
-  pub async fn resolve(&self, key_id: &str) -> Result<DecodingKey, RathError> {
-    self.resolve_with_now(key_id, || self.clock.now()).await
+  pub async fn resolve(&self, key_id: &str) -> Result<Arc<DecodingKey>, RathError> {
+    self
+      .resolve_with_now(key_id, None, || self.clock.now())
+      .await
+  }
+
+  /// Resolves the cached [`DecodingKey`] for `key_id`, verifying that the JWK matches `algorithm`.
+  ///
+  /// # Errors
+  /// Returns [`RathError::InvalidIdentity`] when `algorithm` is unsupported, `key_id` is unknown
+  /// or disallowed, or the key belongs to a different signing algorithm;
+  /// [`RathError::InvalidProviderResponse`] for malformed JWKS payloads; or
+  /// [`RathError::ProviderUnavailable`] when upstream is unreachable with no matching cached key.
+  pub async fn resolve_for_algorithm(
+    &self,
+    key_id: &str,
+    algorithm: Algorithm,
+  ) -> Result<Arc<DecodingKey>, RathError> {
+    self
+      .resolve_with_now(key_id, Some(algorithm), || self.clock.now())
+      .await
   }
 
   #[cfg(test)]
-  async fn resolve_at(&self, key_id: &str, now: Instant) -> Result<DecodingKey, RathError> {
-    self.resolve_with_now(key_id, || now).await
+  async fn resolve_at(&self, key_id: &str, now: Instant) -> Result<Arc<DecodingKey>, RathError> {
+    self.resolve_with_now(key_id, None, || now).await
   }
 
   async fn resolve_with_now(
     &self,
     key_id: &str,
+    expected_algorithm: Option<Algorithm>,
     clock_now: impl Fn() -> Instant,
-  ) -> Result<DecodingKey, RathError> {
+  ) -> Result<Arc<DecodingKey>, RathError> {
+    if expected_algorithm.is_some_and(|alg| !is_supported_algorithm(alg)) {
+      return Err(RathError::InvalidIdentity);
+    }
+
     let started_at = clock_now();
     {
       let cache = self.cache.lock().await;
-      if let Some(result) = cache.fresh_lookup(key_id, clock_now()) {
+      if let Some(result) = cache.fresh_lookup(key_id, expected_algorithm, clock_now()) {
         return result;
       }
     }
@@ -211,7 +237,7 @@ impl JwksResolver {
     let cache = self.cache.lock().await;
     let checked_at = clock_now();
 
-    if let Some(result) = cache.fresh_lookup(key_id, checked_at) {
+    if let Some(result) = cache.fresh_lookup(key_id, expected_algorithm, checked_at) {
       return result;
     }
 
@@ -222,7 +248,7 @@ impl JwksResolver {
         .refresh_retry_after
         .is_some_and(|retry_after| checked_at < retry_after)
     {
-      return cache.result_after_shared_refresh(key_id, checked_at);
+      return cache.result_after_shared_refresh(key_id, expected_algorithm, checked_at);
     }
 
     let etag = cache.etag.clone();
@@ -230,13 +256,18 @@ impl JwksResolver {
 
     let fetch = self.fetcher.fetch(etag).await;
     let mut cache = self.cache.lock().await;
-    cache.apply_fetch(key_id, fetch, clock_now())
+    cache.apply_fetch(key_id, expected_algorithm, fetch, clock_now())
   }
+}
+
+struct CachedKey {
+  key: Arc<DecodingKey>,
+  algorithm: Algorithm,
 }
 
 #[derive(Default)]
 struct JwksCache {
-  keys: HashMap<String, DecodingKey>,
+  keys: HashMap<String, CachedKey>,
   rejected_keys: HashMap<String, RathError>,
   etag: Option<String>,
   fresh_until: Option<Instant>,
@@ -247,7 +278,12 @@ struct JwksCache {
 }
 
 impl JwksCache {
-  fn fresh_lookup(&self, key_id: &str, now: Instant) -> Option<Result<DecodingKey, RathError>> {
+  fn fresh_lookup(
+    &self,
+    key_id: &str,
+    expected_algorithm: Option<Algorithm>,
+    now: Instant,
+  ) -> Option<Result<Arc<DecodingKey>, RathError>> {
     if self
       .fresh_until
       .is_none_or(|fresh_until| now >= fresh_until)
@@ -255,8 +291,11 @@ impl JwksCache {
       return None;
     }
 
-    if let Some(key) = self.keys.get(key_id) {
-      return Some(Ok(key.clone()));
+    if let Some(cached) = self.keys.get(key_id) {
+      if expected_algorithm.is_some_and(|alg| cached.algorithm != alg) {
+        return Some(Err(RathError::InvalidIdentity));
+      }
+      return Some(Ok(Arc::clone(&cached.key)));
     }
 
     self
@@ -265,9 +304,16 @@ impl JwksCache {
       .map(|error| Err(error.clone()))
   }
 
-  fn lookup_key(&self, key_id: &str) -> Result<DecodingKey, RathError> {
-    if let Some(key) = self.keys.get(key_id) {
-      return Ok(key.clone());
+  fn lookup_key(
+    &self,
+    key_id: &str,
+    expected_algorithm: Option<Algorithm>,
+  ) -> Result<Arc<DecodingKey>, RathError> {
+    if let Some(cached) = self.keys.get(key_id) {
+      if expected_algorithm.is_some_and(|alg| cached.algorithm != alg) {
+        return Err(RathError::InvalidIdentity);
+      }
+      return Ok(Arc::clone(&cached.key));
     }
 
     Err(
@@ -279,38 +325,53 @@ impl JwksCache {
     )
   }
 
-  fn last_known_good(&self, key_id: &str, now: Instant) -> Option<DecodingKey> {
+  fn last_known_good(
+    &self,
+    key_id: &str,
+    expected_algorithm: Option<Algorithm>,
+    now: Instant,
+  ) -> Option<Arc<DecodingKey>> {
     self
       .stale_until
       .is_some_and(|stale_until| now <= stale_until)
-      .then(|| self.keys.get(key_id).cloned())
+      .then(|| {
+        self
+          .keys
+          .get(key_id)
+          .filter(|cached| expected_algorithm.is_none_or(|alg| cached.algorithm == alg))
+          .map(|cached| Arc::clone(&cached.key))
+      })
       .flatten()
   }
 
   fn result_after_shared_refresh(
     &self,
     key_id: &str,
+    expected_algorithm: Option<Algorithm>,
     now: Instant,
-  ) -> Result<DecodingKey, RathError> {
+  ) -> Result<Arc<DecodingKey>, RathError> {
     match self.refresh_error.as_ref() {
-      Some(RathError::ProviderUnavailable) => self.last_known_good(key_id, now).map_or_else(
-        || Err(RathError::ProviderUnavailable),
-        |key| {
-          warn!("Using bounded last-known-good JWKS signing key");
-          Ok(key)
-        },
-      ),
+      Some(RathError::ProviderUnavailable) => self
+        .last_known_good(key_id, expected_algorithm, now)
+        .map_or_else(
+          || Err(RathError::ProviderUnavailable),
+          |key| {
+            warn!("Using bounded last-known-good JWKS signing key");
+            Ok(key)
+          },
+        ),
       Some(error) => Err(error.clone()),
-      None => self.lookup_key(key_id),
+      None => self.lookup_key(key_id, expected_algorithm),
     }
   }
 
   fn apply_fetch(
     &mut self,
     key_id: &str,
+    expected_algorithm: Option<Algorithm>,
     fetch: Result<JwksFetch, JwksFetchError>,
     completed_at: Instant,
-  ) -> Result<DecodingKey, RathError> {
+  ) -> Result<Arc<DecodingKey>, RathError> {
     match fetch {
       Ok(JwksFetch::Modified {
         encoded,
@@ -332,7 +393,7 @@ impl JwksCache {
         self.fresh_until = Some(completed_at + ttl);
         self.stale_until = Some(completed_at + ttl + LAST_KNOWN_GOOD_TTL);
         self.record_refresh_success(completed_at);
-        self.lookup_key(key_id)
+        self.lookup_key(key_id, expected_algorithm)
       }
 
       Ok(JwksFetch::NotModified { max_age, etag }) => {
@@ -348,13 +409,13 @@ impl JwksCache {
         self.fresh_until = Some(completed_at + ttl);
         self.stale_until = Some(completed_at + ttl + LAST_KNOWN_GOOD_TTL);
         self.record_refresh_success(completed_at);
-        self.lookup_key(key_id)
+        self.lookup_key(key_id, expected_algorithm)
       }
 
       Err(JwksFetchError::Unavailable) => {
         self.record_refresh_error(RathError::ProviderUnavailable, completed_at);
 
-        if let Some(key) = self.last_known_good(key_id, completed_at) {
+        if let Some(key) = self.last_known_good(key_id, expected_algorithm, completed_at) {
           warn!("Using bounded last-known-good JWKS signing key");
           return Ok(key);
         }
@@ -402,58 +463,108 @@ fn bounded_cache_ttl(max_age: Option<Duration>) -> Duration {
   max_age.unwrap_or(DEFAULT_JWKS_TTL).min(MAX_JWKS_TTL)
 }
 
+const fn is_supported_algorithm(algorithm: Algorithm) -> bool {
+  matches!(
+    algorithm,
+    Algorithm::RS256 | Algorithm::ES256 | Algorithm::EdDSA
+  )
+}
+
 #[derive(Deserialize)]
-struct RawJwkSet {
-  keys: Vec<JsonValue>,
+struct RawJwkSet<'a> {
+  #[serde(borrow)]
+  keys: Vec<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MaybeStr<'a> {
+  Str(#[serde(borrow)] Cow<'a, str>),
+  Other(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize)]
+struct RawJwkKid<'a> {
+  #[serde(default, borrow)]
+  kid: Option<MaybeStr<'a>>,
+}
+
+#[derive(Deserialize)]
+struct RawJwk<'a> {
+  #[serde(default, borrow)]
+  kty: Option<Cow<'a, str>>,
+  #[serde(default, borrow)]
+  alg: Option<Cow<'a, str>>,
+  #[serde(default, rename = "use", borrow)]
+  public_key_use: Option<Cow<'a, str>>,
+  #[serde(default, borrow)]
+  key_ops: Option<Vec<Cow<'a, str>>>,
+  #[serde(default, borrow)]
+  crv: Option<Cow<'a, str>>,
+  #[serde(default, borrow)]
+  n: Option<Cow<'a, str>>,
+  #[serde(default, borrow)]
+  e: Option<Cow<'a, str>>,
+  #[serde(default, borrow)]
+  x: Option<Cow<'a, str>>,
+  #[serde(default, borrow)]
+  y: Option<Cow<'a, str>>,
 }
 
 struct ParsedJwks {
-  valid_keys: HashMap<String, DecodingKey>,
+  valid_keys: HashMap<String, CachedKey>,
   rejected_keys: HashMap<String, RathError>,
 }
 
 fn parse_jwks(encoded_jwks: &[u8]) -> Result<ParsedJwks, RathError> {
-  let jwks: RawJwkSet = serde_json::from_slice(encoded_jwks).map_err(|_| {
+  let jwks: RawJwkSet<'_> = serde_json::from_slice(encoded_jwks).map_err(|_| {
     warn!(
       bytes = encoded_jwks.len(),
       "JWKS response JSON could not be decoded"
     );
     RathError::InvalidProviderResponse
   })?;
-  let mut seen = HashSet::with_capacity(jwks.keys.len());
-  let mut valid_keys = HashMap::new();
-  let mut rejected_keys = HashMap::new();
+  let mut valid_keys: HashMap<String, CachedKey> = HashMap::with_capacity(jwks.keys.len());
+  let mut rejected_keys: HashMap<String, RathError> = HashMap::new();
 
-  for encoded_jwk in jwks.keys {
-    let Some(key_id) = encoded_jwk
-      .get("kid")
-      .and_then(JsonValue::as_str)
-      .filter(|key_id| !key_id.is_empty())
-      .map(ToOwned::to_owned)
-    else {
+  for raw_jwk in jwks.keys {
+    let Ok(header) = serde_json::from_str::<RawJwkKid<'_>>(raw_jwk.get()) else {
       continue;
     };
+    let Some(MaybeStr::Str(key_id)) = header.kid else {
+      continue;
+    };
+    if key_id.is_empty() {
+      continue;
+    }
 
-    if !seen.insert(key_id.clone()) {
+    if valid_keys.contains_key(key_id.as_ref()) || rejected_keys.contains_key(key_id.as_ref()) {
       return Err(RathError::InvalidProviderResponse);
     }
 
-    let Ok(jwk) = serde_json::from_value::<Jwk>(encoded_jwk) else {
+    let key_id = key_id.into_owned();
+    let Ok(jwk) = serde_json::from_str::<RawJwk<'_>>(raw_jwk.get()) else {
       rejected_keys.insert(key_id, RathError::InvalidProviderResponse);
       continue;
     };
 
-    if !jwk_is_allowed(&jwk) {
+    let Some(algorithm) = jwk_allowed_algorithm(&jwk) else {
       rejected_keys.insert(key_id, RathError::InvalidIdentity);
       continue;
-    }
+    };
 
-    let Ok(key) = DecodingKey::from_jwk(&jwk) else {
+    let Ok(key) = build_decoding_key(algorithm, &jwk) else {
       rejected_keys.insert(key_id, RathError::InvalidProviderResponse);
       continue;
     };
 
-    valid_keys.insert(key_id, key);
+    valid_keys.insert(
+      key_id,
+      CachedKey {
+        key: Arc::new(key),
+        algorithm,
+      },
+    );
   }
 
   Ok(ParsedJwks {
@@ -462,21 +573,75 @@ fn parse_jwks(encoded_jwks: &[u8]) -> Result<ParsedJwks, RathError> {
   })
 }
 
-fn jwk_is_allowed(jwk: &Jwk) -> bool {
-  let algorithm_matches = matches!(jwk.common.key_algorithm, None | Some(KeyAlgorithm::RS256));
-  let use_matches = matches!(
-    jwk.common.public_key_use,
-    None | Some(PublicKeyUse::Signature)
-  );
-  let operations_match = jwk.common.key_operations.as_ref().is_none_or(|operations| {
-    !operations.is_empty()
-      && operations
-        .iter()
-        .all(|operation| matches!(operation, KeyOperations::Verify))
+fn jwk_allowed_algorithm(jwk: &RawJwk<'_>) -> Option<Algorithm> {
+  let use_matches = matches!(jwk.public_key_use.as_deref(), None | Some("sig"));
+  let operations_match = jwk.key_ops.as_ref().is_none_or(|operations| {
+    !operations.is_empty() && operations.iter().all(|operation| operation == "verify")
   });
-  let key_type_matches = matches!(jwk.algorithm, AlgorithmParameters::RSA(_));
+  if !use_matches || !operations_match {
+    return None;
+  }
 
-  algorithm_matches && use_matches && operations_match && key_type_matches
+  match (jwk.kty.as_deref(), jwk.crv.as_deref(), jwk.alg.as_deref()) {
+    (Some("RSA"), None, None | Some("RS256")) => Some(Algorithm::RS256),
+    (Some("EC"), Some("P-256"), None | Some("ES256")) => Some(Algorithm::ES256),
+    (Some("OKP"), Some("Ed25519"), None | Some("EdDSA")) => Some(Algorithm::EdDSA),
+    _ => None,
+  }
+}
+
+fn build_decoding_key(algorithm: Algorithm, jwk: &RawJwk<'_>) -> Result<DecodingKey, RathError> {
+  match algorithm {
+    Algorithm::RS256 => {
+      let (Some(modulus), Some(exponent)) = (jwk.n.as_deref(), jwk.e.as_deref()) else {
+        return Err(RathError::InvalidProviderResponse);
+      };
+      if modulus.is_empty() || exponent.is_empty() {
+        return Err(RathError::InvalidProviderResponse);
+      }
+      DecodingKey::from_rsa_components(modulus, exponent)
+        .map_err(|_| RathError::InvalidProviderResponse)
+    }
+    Algorithm::ES256 => {
+      let (Some(x), Some(y)) = (jwk.x.as_deref(), jwk.y.as_deref()) else {
+        return Err(RathError::InvalidProviderResponse);
+      };
+      if x.trim_end_matches('=').len() != B64URL_32_BYTE_UNPADDED_LEN
+        || y.trim_end_matches('=').len() != B64URL_32_BYTE_UNPADDED_LEN
+      {
+        return Err(RathError::InvalidProviderResponse);
+      }
+      let key =
+        DecodingKey::from_ec_components(x, y).map_err(|_| RathError::InvalidProviderResponse)?;
+      if key
+        .try_get_as_bytes()
+        .is_ok_and(|bytes| bytes.len() == P256_UNCOMPRESSED_POINT_BYTES)
+      {
+        Ok(key)
+      } else {
+        Err(RathError::InvalidProviderResponse)
+      }
+    }
+    Algorithm::EdDSA => {
+      let Some(x) = jwk.x.as_deref() else {
+        return Err(RathError::InvalidProviderResponse);
+      };
+      if x.trim_end_matches('=').len() != B64URL_32_BYTE_UNPADDED_LEN {
+        return Err(RathError::InvalidProviderResponse);
+      }
+      let key =
+        DecodingKey::from_ed_components(x).map_err(|_| RathError::InvalidProviderResponse)?;
+      if key
+        .try_get_as_bytes()
+        .is_ok_and(|bytes| bytes.len() == ED25519_PUBLIC_KEY_BYTES)
+      {
+        Ok(key)
+      } else {
+        Err(RathError::InvalidProviderResponse)
+      }
+    }
+    _ => Err(RathError::InvalidIdentity),
+  }
 }
 
 #[cfg(test)]
@@ -491,7 +656,7 @@ mod tests {
   };
 
   use async_trait::async_trait;
-  use jsonwebtoken::DecodingKey;
+  use jsonwebtoken::{Algorithm, DecodingKey};
   use serde_json::json;
   use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
@@ -501,7 +666,7 @@ mod tests {
 
   use super::{
     HttpJwksFetcher, JwksFetch, JwksFetchError, JwksFetcher, JwksResolver, LAST_KNOWN_GOOD_TTL,
-    MonotonicClock, jwk_is_allowed, parse_jwks,
+    MonotonicClock, RawJwk, jwk_allowed_algorithm, parse_jwks,
   };
   use crate::error::RathError;
 
@@ -512,16 +677,25 @@ mod tests {
     "HR9sMoweh5ofhufzSdVoDKQ6YY1-PpvoXttZsMr0gEr9BcLqsysF2pCtBbkI_uvN6QvYZvlUWAMvVWvo",
     "nfx4gah6Qt-6ioSNmXQ1yw",
   );
+  const P256_X: &str = "N96-5OT0hoSBIsAwcMRp-u5w9ptGY8rt7BeH7mUwOKM";
+  const P256_Y: &str = "97KynGDvZvL--RimDNZfjG5grYlDIfqpvgSccGTNJ-I";
+  const ED25519_X: &str = "oFJsjwxi2ZWhuBPFLmyh9ij7fbs9DILIIchhIQjmsPE";
 
   fn verified_keys(
     encoded_jwks: &[u8],
     requested_key_id: &str,
-  ) -> Result<HashMap<String, DecodingKey>, RathError> {
+  ) -> Result<HashMap<String, Arc<DecodingKey>>, RathError> {
     let parsed = parse_jwks(encoded_jwks)?;
     if let Some(error) = parsed.rejected_keys.get(requested_key_id) {
       return Err(error.clone());
     }
-    Ok(parsed.valid_keys)
+    Ok(
+      parsed
+        .valid_keys
+        .into_iter()
+        .map(|(kid, cached)| (kid, cached.key))
+        .collect(),
+    )
   }
 
   struct FakeFetcher {
@@ -697,12 +871,13 @@ mod tests {
     let resolver = JwksResolver::new(fetcher.clone());
     let now = Instant::now();
 
-    resolver.resolve_at("key-1", now).await.expect("key loads");
-    resolver
+    let first = resolver.resolve_at("key-1", now).await.expect("key loads");
+    let second = resolver
       .resolve_at("key-1", now + Duration::from_secs(30))
       .await
       .expect("fresh key is reused");
 
+    assert!(Arc::ptr_eq(&first, &second));
     assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
   }
 
@@ -819,8 +994,8 @@ mod tests {
   async fn run_concurrent_waiters(
     failure: BlockingRefreshFailure,
   ) -> (
-    Result<DecodingKey, RathError>,
-    Result<DecodingKey, RathError>,
+    Result<Arc<DecodingKey>, RathError>,
+    Result<Arc<DecodingKey>, RathError>,
     usize,
   ) {
     let (_, clock, fetcher, resolver) = setup_stale_resolver(failure).await;
@@ -878,17 +1053,28 @@ mod tests {
   }
 
   #[test]
-  fn jwks_ignores_an_unrelated_unsupported_key() {
+  fn jwks_parses_rs256_es256_eddsa_and_ignores_unrelated_es256k_key() {
     let encoded = serde_json::to_vec(&json!({
       "keys": [
-        { "alg": "ES256", "crv": "P-256", "kid": "other", "kty": "EC", "x": "AA", "y": "AA" },
-        { "alg": "RS256", "e": "AQAB", "kid": "expected", "kty": "RSA", "n": RSA_MODULUS, "use": "sig" }
+        { "alg": "ES256K", "crv": "secp256k1", "kid": "oidc-es256k-1", "kty": "EC", "x": P256_X, "y": P256_Y, "key_ops": ["verify"], "ext": true },
+        { "alg": "ES256", "crv": "P-256", "kid": "oidc-es256-1", "kty": "EC", "x": P256_X, "y": P256_Y, "key_ops": ["verify"], "ext": true },
+        { "alg": "EdDSA", "crv": "Ed25519", "kid": "oidc-eddsa-1", "kty": "OKP", "x": ED25519_X, "key_ops": ["verify"], "ext": true },
+        { "alg": "RS256", "e": "AQAB", "kid": "oidc-1", "kty": "RSA", "n": RSA_MODULUS, "key_ops": ["verify"], "ext": true },
+        null,
+        123,
+        { "kid": 42, "kty": "RSA" }
       ]
     }))
     .expect("JWKS fixture serializes");
 
-    let keys = verified_keys(&encoded, "expected").expect("requested key is valid");
-    assert!(keys.contains_key("expected"));
+    let keys = verified_keys(&encoded, "oidc-1").expect("RSA key is valid");
+    assert!(keys.contains_key("oidc-1"));
+    assert!(keys.contains_key("oidc-es256-1"));
+    assert!(keys.contains_key("oidc-eddsa-1"));
+    assert_eq!(
+      verified_keys(&encoded, "oidc-es256k-1").map(|_| ()),
+      Err(RathError::InvalidIdentity)
+    );
   }
 
   #[test]
@@ -913,58 +1099,126 @@ mod tests {
 
   #[test]
   fn malformed_requested_key_material_is_a_provider_response_failure() {
-    let malformed_key = serde_json::to_vec(&json!({
-      "keys": [{
-        "alg": "RS256", "e": "AQAB", "kid": "expected", "kty": "RSA",
-        "n": "***", "use": "sig"
-      }]
-    }))
-    .expect("JWKS fixture serializes");
+    let cases = [
+      json!({ "alg": "RS256", "e": "AQAB", "kid": "expected", "kty": "RSA", "n": "***", "use": "sig" }),
+      json!({ "alg": "RS256", "e": "AQAB", "kid": "expected", "kty": "RSA", "use": "sig" }),
+      json!({ "alg": "RS256", "e": "", "kid": "expected", "kty": "RSA", "n": RSA_MODULUS }),
+      json!({ "alg": "ES256", "crv": "P-256", "kid": "expected", "kty": "EC", "x": "AA", "y": "AA" }),
+      json!({ "alg": "ES256", "crv": "P-256", "kid": "expected", "kty": "EC", "x": P256_X }),
+      json!({ "alg": "ES256", "crv": "P-256", "kid": "expected", "kty": "EC", "x": "!".repeat(43), "y": P256_Y }),
+      json!({ "alg": "EdDSA", "crv": "Ed25519", "kid": "expected", "kty": "OKP", "x": "AA" }),
+      json!({ "alg": "EdDSA", "crv": "Ed25519", "kid": "expected", "kty": "OKP" }),
+      json!({ "alg": "EdDSA", "crv": "Ed25519", "kid": "expected", "kty": "OKP", "x": "!".repeat(43) }),
+    ];
 
-    assert_eq!(
-      verified_keys(&malformed_key, "expected").map(|_| ()),
-      Err(RathError::InvalidProviderResponse)
-    );
+    for key in cases {
+      let encoded = serde_json::to_vec(&json!({ "keys": [key] })).expect("JWKS fixture serializes");
+      assert_eq!(
+        verified_keys(&encoded, "expected").map(|_| ()),
+        Err(RathError::InvalidProviderResponse)
+      );
+    }
   }
 
   #[test]
   fn signing_key_must_match_the_pinned_policy() {
-    let allowed = serde_json::from_value(json!({
-      "alg": "RS256", "e": "AQAB", "kid": "key", "kty": "RSA",
-      "n": RSA_MODULUS, "use": "sig"
-    }))
-    .expect("valid RSA JWK");
-    let wrong_algorithm = serde_json::from_value(json!({
-      "alg": "RS512", "e": "AQAB", "kid": "key", "kty": "RSA",
-      "n": RSA_MODULUS, "use": "sig"
-    }))
-    .expect("valid RSA JWK");
-    let wrong_use = serde_json::from_value(json!({
-      "alg": "RS256", "e": "AQAB", "kid": "key", "kty": "RSA",
-      "n": RSA_MODULUS, "use": "enc"
-    }))
-    .expect("RSA enc JWK");
-    let wrong_ops = serde_json::from_value(json!({
-      "alg": "RS256", "e": "AQAB", "kid": "key", "kty": "RSA",
-      "n": RSA_MODULUS, "key_ops": ["sign"]
-    }))
-    .expect("RSA sign JWK");
-    let empty_ops = serde_json::from_value(json!({
-      "alg": "RS256", "e": "AQAB", "kid": "key", "kty": "RSA",
-      "n": RSA_MODULUS, "key_ops": []
-    }))
-    .expect("RSA empty ops JWK");
-    let ec_with_rs256 = serde_json::from_value(json!({
-      "alg": "RS256", "crv": "P-256", "kid": "key", "kty": "EC", "x": "AA", "y": "AA"
-    }))
-    .expect("EC JWK");
+    let parse_one = |value: serde_json::Value| -> Option<Algorithm> {
+      let raw = serde_json::to_string(&value).expect("JWK serializes");
+      let jwk: RawJwk<'_> = serde_json::from_str(&raw).expect("RawJwk parses");
+      jwk_allowed_algorithm(&jwk)
+    };
 
-    assert!(jwk_is_allowed(&allowed));
-    assert!(!jwk_is_allowed(&wrong_algorithm));
-    assert!(!jwk_is_allowed(&wrong_use));
-    assert!(!jwk_is_allowed(&wrong_ops));
-    assert!(!jwk_is_allowed(&empty_ops));
-    assert!(!jwk_is_allowed(&ec_with_rs256));
+    assert_eq!(
+      parse_one(json!({
+        "alg": "RS256", "e": "AQAB", "kid": "key", "kty": "RSA",
+        "n": RSA_MODULUS, "use": "sig"
+      })),
+      Some(Algorithm::RS256)
+    );
+    assert_eq!(
+      parse_one(json!({
+        "alg": "ES256", "crv": "P-256", "kid": "key", "kty": "EC",
+        "x": P256_X, "y": P256_Y, "use": "sig"
+      })),
+      Some(Algorithm::ES256)
+    );
+    assert_eq!(
+      parse_one(json!({
+        "alg": "EdDSA", "crv": "Ed25519", "kid": "key", "kty": "OKP",
+        "x": ED25519_X, "key_ops": ["verify"]
+      })),
+      Some(Algorithm::EdDSA)
+    );
+
+    for disallowed in [
+      json!({ "alg": "RS512", "e": "AQAB", "kty": "RSA", "n": RSA_MODULUS, "use": "sig" }),
+      json!({ "alg": "RS256", "e": "AQAB", "kty": "RSA", "n": RSA_MODULUS, "use": "enc" }),
+      json!({ "alg": "RS256", "e": "AQAB", "kty": "RSA", "n": RSA_MODULUS, "key_ops": ["sign"] }),
+      json!({ "alg": "RS256", "e": "AQAB", "kty": "RSA", "n": RSA_MODULUS, "key_ops": [] }),
+      json!({ "alg": "RS256", "crv": "P-256", "kty": "EC", "x": P256_X, "y": P256_Y }),
+      json!({ "alg": "ES256K", "crv": "secp256k1", "kty": "EC", "x": P256_X, "y": P256_Y }),
+      json!({ "alg": "ES384", "crv": "P-384", "kty": "EC", "x": P256_X, "y": P256_Y }),
+      json!({ "alg": "EdDSA", "crv": "Ed448", "kty": "OKP", "x": ED25519_X }),
+      json!({ "alg": "HS256", "kty": "oct", "k": "secret" }),
+    ] {
+      assert_eq!(parse_one(disallowed), None);
+    }
+  }
+
+  #[tokio::test]
+  async fn resolve_for_algorithm_enforces_algorithm_binding_without_extra_refreshes() {
+    let payload = serde_json::to_vec(&json!({
+      "keys": [
+        { "alg": "RS256", "e": "AQAB", "kid": "k-rsa", "kty": "RSA", "n": RSA_MODULUS },
+        { "alg": "ES256", "crv": "P-256", "kid": "k-ec", "kty": "EC", "x": P256_X, "y": P256_Y },
+        { "alg": "EdDSA", "crv": "Ed25519", "kid": "k-ed", "kty": "OKP", "x": ED25519_X }
+      ]
+    }))
+    .expect("JWKS serializes");
+    let fetcher = Arc::new(FakeFetcher::new(vec![Ok(JwksFetch::Modified {
+      encoded: payload,
+      max_age: Some(Duration::from_secs(60)),
+      etag: None,
+    })]));
+    let resolver = JwksResolver::new(fetcher.clone());
+
+    assert_eq!(
+      resolver
+        .resolve_for_algorithm("k-rsa", Algorithm::HS256)
+        .await
+        .err(),
+      Some(RathError::InvalidIdentity)
+    );
+    assert_eq!(fetcher.calls.load(Ordering::SeqCst), 0);
+
+    resolver
+      .resolve_for_algorithm("k-rsa", Algorithm::RS256)
+      .await
+      .expect("RSA key matches RS256");
+    resolver
+      .resolve_for_algorithm("k-ec", Algorithm::ES256)
+      .await
+      .expect("EC key matches ES256");
+    resolver
+      .resolve_for_algorithm("k-ed", Algorithm::EdDSA)
+      .await
+      .expect("OKP key matches EdDSA");
+
+    assert_eq!(
+      resolver
+        .resolve_for_algorithm("k-ec", Algorithm::RS256)
+        .await
+        .err(),
+      Some(RathError::InvalidIdentity)
+    );
+    assert_eq!(
+      resolver
+        .resolve_for_algorithm("k-rsa", Algorithm::ES256)
+        .await
+        .err(),
+      Some(RathError::InvalidIdentity)
+    );
+    assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
   }
 
   #[tokio::test]

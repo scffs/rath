@@ -1,6 +1,6 @@
-use std::{sync::Arc, time::Duration};
+use std::{borrow::Cow, sync::Arc, time::Duration};
 
-use jsonwebtoken::{Algorithm, Validation, decode, decode_header};
+use jsonwebtoken::{Algorithm, Validation, decode, decode_header, errors::ErrorKind};
 use reqwest::{Client, header::HeaderValue};
 use secrecy::SecretString;
 use serde::Deserialize;
@@ -28,12 +28,74 @@ const AUTHORIZATION_URL: &str = "https://oauth.telegram.org/auth";
 const TOKEN_URL: &str = "https://oauth.telegram.org/token";
 const JWKS_URL: &str = "https://oauth.telegram.org/.well-known/jwks.json";
 
+struct AllowedValidations {
+  rs256: Option<Validation>,
+  es256: Option<Validation>,
+  eddsa: Option<Validation>,
+}
+
+impl AllowedValidations {
+  fn from_config(allowed_algs: &[TelegramSigningAlg], client_id: &str) -> Result<Self, RathError> {
+    if allowed_algs.is_empty() {
+      return Err(RathError::InvalidConfig(
+        ConfigError::InvalidAllowedAlgorithms,
+      ));
+    }
+
+    let mut validations = Self {
+      rs256: None,
+      es256: None,
+      eddsa: None,
+    };
+
+    for alg in allowed_algs {
+      match alg {
+        TelegramSigningAlg::Rs256 => {
+          validations
+            .rs256
+            .get_or_insert_with(|| build_validation(Algorithm::RS256, client_id));
+        }
+        TelegramSigningAlg::Es256 => {
+          validations
+            .es256
+            .get_or_insert_with(|| build_validation(Algorithm::ES256, client_id));
+        }
+        TelegramSigningAlg::EdDsa => {
+          validations
+            .eddsa
+            .get_or_insert_with(|| build_validation(Algorithm::EdDSA, client_id));
+        }
+      }
+    }
+
+    Ok(validations)
+  }
+
+  const fn validation_for(&self, algorithm: Algorithm) -> Option<&Validation> {
+    match algorithm {
+      Algorithm::RS256 => self.rs256.as_ref(),
+      Algorithm::ES256 => self.es256.as_ref(),
+      Algorithm::EdDSA => self.eddsa.as_ref(),
+      _ => None,
+    }
+  }
+}
+
+fn build_validation(algorithm: Algorithm, client_id: &str) -> Validation {
+  let mut validation = Validation::new(algorithm);
+  validation.validate_nbf = true;
+  validation.set_issuer(&[TELEGRAM_ISSUER]);
+  validation.set_audience(&[client_id]);
+  validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+  validation
+}
+
 pub(crate) struct TelegramProvider {
   client: Client,
   client_id: Box<str>,
   basic_auth: HeaderValue,
   default_scope: Box<str>,
-  allowed_algs: Vec<TelegramSigningAlg>,
+  validations: AllowedValidations,
   authorization_url: Url,
   token_url: Url,
   jwks: JwksResolver,
@@ -41,14 +103,9 @@ pub(crate) struct TelegramProvider {
 
 impl TelegramProvider {
   pub(crate) fn new(client: Client, config: &TelegramConfig) -> Result<Self, RathError> {
-    if config.allowed_algs.is_empty() {
-      return Err(RathError::InvalidConfig(
-        ConfigError::InvalidAllowedAlgorithms,
-      ));
-    }
-
     let client_id = validate_client_id(&config.client_id)?;
     let client_secret = validate_secret(&config.client_secret)?;
+    let validations = AllowedValidations::from_config(&config.allowed_algs, &client_id)?;
     let basic_auth = build_basic_auth_header(&client_id, &client_secret)?;
     let jwks_url = parse_endpoint(config.jwks_url.as_deref(), JWKS_URL)?;
     let fetcher = config
@@ -60,8 +117,8 @@ impl TelegramProvider {
       client,
       client_id,
       basic_auth,
-      default_scope: config.scopes.join(" ").into_boxed_str(),
-      allowed_algs: config.allowed_algs.clone(),
+      default_scope: join_scopes(config.scopes.iter().map(String::as_str)).into_boxed_str(),
+      validations,
       authorization_url: parse_endpoint(config.authorization_url.as_deref(), AUTHORIZATION_URL)?,
       token_url: parse_endpoint(config.token_url.as_deref(), TOKEN_URL)?,
       jwks: JwksResolver::new(fetcher),
@@ -78,7 +135,7 @@ impl TelegramProvider {
     let nonce = request.nonce.ok_or(RathError::InvalidFlow)?;
     let owned_scope;
     let scope = if let Some(scopes) = request.scopes {
-      owned_scope = scopes.join(" ");
+      owned_scope = join_scopes(scopes.iter().copied());
       owned_scope.as_str()
     } else {
       self.default_scope.as_ref()
@@ -88,7 +145,7 @@ impl TelegramProvider {
       base: &self.authorization_url,
       client_id: &self.client_id,
       redirect_uri: request.redirect_uri,
-      scope: Some(scope),
+      scope: (!scope.is_empty()).then_some(scope),
       state: request.state,
       pkce_challenge: Some(request.pkce_challenge),
       nonce: Some(nonce),
@@ -103,6 +160,9 @@ impl TelegramProvider {
     let CallbackCode::Telegram { code } = request.callback else {
       return Err(RathError::InvalidFlow);
     };
+    if code.is_empty() {
+      return Err(RathError::InvalidFlow);
+    }
     let nonce = request.nonce.ok_or(RathError::InvalidFlow)?;
     let form = [
       ("grant_type", "authorization_code"),
@@ -126,12 +186,12 @@ impl TelegramProvider {
     let token = decode_token_response(&body)?;
     let identity = self.verify_id_token(&token.id_token, nonce).await?;
     let tokens = TokenSet {
-      access_token: SecretString::from(token.access_token),
-      token_type: token.token_type,
+      access_token: cow_to_secret(token.access_token),
+      token_type: token.token_type.into_owned(),
       expires_in: token.expires_in.map(Duration::from_secs),
-      refresh_token: token.refresh_token.map(SecretString::from),
+      refresh_token: token.refresh_token.map(cow_to_secret),
       refresh_token_expires_in: None,
-      id_token: Some(SecretString::from(token.id_token)),
+      id_token: Some(cow_to_secret(token.id_token)),
       scopes: split_scopes(token.scope.as_deref()),
     };
 
@@ -144,34 +204,32 @@ impl TelegramProvider {
     nonce: &Nonce,
   ) -> Result<VerifiedIdentity, RathError> {
     let header = decode_header(id_token).map_err(|_| RathError::InvalidIdentity)?;
-    let allowed = self.allowed_algs.iter().any(|alg| match alg {
-      TelegramSigningAlg::Rs256 => header.alg == Algorithm::RS256,
-      TelegramSigningAlg::Es256 => header.alg == Algorithm::ES256,
-      TelegramSigningAlg::EdDsa => header.alg == Algorithm::EdDSA,
-    });
-    if !allowed {
-      return Err(RathError::InvalidIdentity);
-    }
+    let validation = self
+      .validations
+      .validation_for(header.alg)
+      .ok_or(RathError::InvalidIdentity)?;
+    let key_id = header
+      .kid
+      .as_deref()
+      .filter(|kid| !kid.is_empty())
+      .ok_or(RathError::InvalidIdentity)?;
+    let decoding_key = self.jwks.resolve_for_algorithm(key_id, header.alg).await?;
 
-    let key_id = header.kid.ok_or(RathError::InvalidIdentity)?;
-    let decoding_key = self.jwks.resolve(&key_id).await?;
-    let mut validation = Validation::new(header.alg);
-    validation.validate_nbf = true;
-    validation.set_issuer(&[TELEGRAM_ISSUER]);
-    validation.set_audience(&[self.client_id.as_ref()]);
-    validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
-
-    let claims = decode::<TelegramClaims>(id_token, &decoding_key, &validation)
-      .map_err(|_| RathError::InvalidIdentity)?
+    let claims = decode::<TelegramClaims>(id_token, &decoding_key, validation)
+      .map_err(|error| {
+        let category = jwt_error_category(error.kind());
+        warn!(category, "Telegram ID token validation failed");
+        RathError::InvalidIdentity
+      })?
       .claims;
 
     validate_claims(&claims, self.client_id.as_ref(), nonce.as_str())?;
     let name = trim_owned_non_empty(claims.name);
+    let given_name = trim_owned_non_empty(claims.given_name);
+    let family_name = trim_owned_non_empty(claims.family_name);
     let username = trim_owned_non_empty(claims.preferred_username);
     let avatar_url = trim_owned_non_empty(claims.picture);
-    let display_name = name
-      .or_else(|| username.clone())
-      .unwrap_or_else(|| "Telegram user".into());
+    let display_name = resolve_display_name(name, given_name, family_name, username.as_deref());
 
     Ok(VerifiedIdentity {
       provider: ProviderKind::Telegram,
@@ -189,28 +247,82 @@ impl TelegramProvider {
   }
 }
 
-#[derive(Debug, Deserialize)]
-struct TelegramTokenResponse {
-  access_token: String,
-  id_token: String,
-  token_type: String,
-  #[serde(default)]
-  expires_in: Option<u64>,
-  #[serde(default)]
-  refresh_token: Option<String>,
-  #[serde(default)]
-  scope: Option<String>,
+fn join_scopes<'a>(scopes: impl IntoIterator<Item = &'a str>) -> String {
+  let mut out = String::new();
+  for scope in scopes {
+    let trimmed = scope.trim();
+    if trimmed.is_empty() {
+      continue;
+    }
+    if !out.is_empty() {
+      out.push(' ');
+    }
+    out.push_str(trimmed);
+  }
+  out
 }
 
-fn decode_token_response(encoded: &[u8]) -> Result<TelegramTokenResponse, RathError> {
-  let Ok(token) = serde_json::from_slice::<TelegramTokenResponse>(encoded) else {
+fn cow_to_secret(value: Cow<'_, str>) -> SecretString {
+  match value {
+    Cow::Borrowed(text) => SecretString::from(text),
+    Cow::Owned(text) => SecretString::from(text),
+  }
+}
+
+fn resolve_display_name(
+  name: Option<String>,
+  given_name: Option<String>,
+  family_name: Option<String>,
+  username: Option<&str>,
+) -> String {
+  if let Some(full_name) = name {
+    return full_name;
+  }
+
+  match (given_name, family_name) {
+    (Some(mut first), Some(last)) => {
+      first.reserve(1 + last.len());
+      first.push(' ');
+      first.push_str(&last);
+      first
+    }
+    (Some(first), None) => first,
+    (None, Some(last)) => last,
+    (None, None) => username.map_or_else(|| "Telegram user".to_owned(), ToOwned::to_owned),
+  }
+}
+
+const fn jwt_error_category(kind: &ErrorKind) -> &'static str {
+  match kind {
+    ErrorKind::InvalidSignature => "invalid_signature",
+    ErrorKind::ExpiredSignature => "expired",
+    ErrorKind::ImmatureSignature => "not_before",
+    _ => "invalid_token",
+  }
+}
+
+#[derive(Deserialize)]
+struct TelegramTokenResponse<'a> {
+  #[serde(borrow)]
+  access_token: Cow<'a, str>,
+  #[serde(borrow)]
+  id_token: Cow<'a, str>,
+  #[serde(borrow)]
+  token_type: Cow<'a, str>,
+  #[serde(default)]
+  expires_in: Option<u64>,
+  #[serde(default, borrow)]
+  refresh_token: Option<Cow<'a, str>>,
+  #[serde(default, borrow)]
+  scope: Option<Cow<'a, str>>,
+}
+
+fn decode_token_response(encoded: &[u8]) -> Result<TelegramTokenResponse<'_>, RathError> {
+  let Ok(token) = serde_json::from_slice::<TelegramTokenResponse<'_>>(encoded) else {
     if let Some(error) = decode_oauth_200_error(ProviderKind::Telegram, encoded) {
       return Err(error);
     }
-    warn!(
-      bytes = encoded.len(),
-      "Telegram token response JSON could not be decoded"
-    );
+    warn!("Telegram token response JSON could not be decoded");
     return Err(RathError::InvalidProviderResponse);
   };
 
@@ -247,6 +359,10 @@ struct TelegramClaims {
   #[serde(default)]
   name: Option<String>,
   #[serde(default)]
+  given_name: Option<String>,
+  #[serde(default)]
+  family_name: Option<String>,
+  #[serde(default)]
   preferred_username: Option<String>,
   #[serde(default)]
   picture: Option<String>,
@@ -282,5 +398,74 @@ fn validate_claims(
     Ok(())
   } else {
     Err(RathError::InvalidIdentity)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::borrow::Cow;
+
+  use jsonwebtoken::Algorithm;
+  use reqwest::Client;
+  use secrecy::ExposeSecret as _;
+
+  use super::{TelegramProvider, cow_to_secret, decode_token_response};
+  use crate::{
+    config::TelegramConfig,
+    error::RathError,
+    pkce::{CsrfState, Nonce, PkcePair},
+    types::{AuthorizationRequest, AuthorizationStart, CallbackCode, ExchangeRequest},
+  };
+
+  #[tokio::test]
+  async fn telegram_provider_defensive_guards_and_escaped_tokens() {
+    let provider = TelegramProvider::new(Client::new(), &TelegramConfig::new("cid", "csec"))
+      .expect("provider builds");
+    let state = CsrfState::generate();
+    let pkce = PkcePair::generate();
+    let nonce = Nonce::generate();
+
+    assert!(
+      provider
+        .validations
+        .validation_for(Algorithm::HS256)
+        .is_none()
+    );
+    assert_eq!(
+      provider
+        .authorization_url(
+          AuthorizationRequest::new(
+            &AuthorizationStart::github(),
+            "https://app.example/cb",
+            &state,
+            pkce.challenge(),
+          )
+          .with_nonce(&nonce)
+        )
+        .err(),
+      Some(RathError::InvalidFlow)
+    );
+
+    let wrong_cb = CallbackCode::Github { code: "c".into() };
+    assert_eq!(
+      provider
+        .authenticate(
+          ExchangeRequest::new(&wrong_cb, "https://app.example/cb", &state, pkce.verifier())
+            .with_nonce(&nonce)
+        )
+        .await
+        .err(),
+      Some(RathError::InvalidFlow)
+    );
+
+    let token = decode_token_response(
+      br#"{"access_token":"tok\u002d1","id_token":"id\u002d1","token_type":"Bearer"}"#,
+    )
+    .expect("escaped token JSON decodes");
+    assert_eq!(cow_to_secret(token.access_token).expose_secret(), "tok-1");
+    assert_eq!(
+      cow_to_secret(Cow::Borrowed("borrowed")).expose_secret(),
+      "borrowed"
+    );
   }
 }
