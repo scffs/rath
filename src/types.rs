@@ -677,7 +677,7 @@ pub struct VerifiedIdentity {
   pub provider: ProviderKind,
   /// Stable provider-scoped user identifier (`sub` / numeric ID string).
   pub subject: String,
-  /// Provider-specific numeric user ID when distinct from `subject` (e.g., Telegram Bot API `id`).
+  /// Provider-specific numeric user ID when available (e.g., Telegram Bot API `id` or GitHub `id`).
   pub provider_numeric_id: Option<u64>,
   /// Human-readable display name, falling back to username or provider name when absent.
   pub display_name: String,

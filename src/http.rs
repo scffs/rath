@@ -1,28 +1,96 @@
-use std::{ops::Deref, time::Duration};
+use std::ops::Deref;
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
+use std::time::Duration;
 
 #[cfg(any(feature = "telegram", feature = "yandex"))]
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
+use reqwest::Response;
 #[cfg(any(feature = "telegram", feature = "yandex", feature = "github"))]
 use reqwest::header::HeaderValue;
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
 use reqwest::{
-  Client, RequestBuilder, Response, StatusCode,
+  Client, RequestBuilder, StatusCode,
   header::{self, HeaderMap},
 };
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
 use secrecy::{ExposeSecret as _, SecretString};
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
 use serde::Deserialize;
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
 use tracing::{debug, warn};
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
 use url::{Url, form_urlencoded};
 
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
 use crate::{
   error::{ConfigError, OAuthErrorCode, RathError},
   pkce::{CsrfState, Nonce, PkceChallenge},
   types::ProviderKind,
 };
 
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
 const PROVIDER_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
 const PROVIDER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
 const PROVIDER_REQUEST_TIMEOUT: Duration = Duration::from_secs(14);
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
 const TOKEN_RESPONSE_MAX_BYTES: usize = 64 * 1024;
 #[cfg(any(feature = "yandex", feature = "vkid", feature = "github"))]
 pub(crate) const USER_INFO_RESPONSE_MAX_BYTES: usize = 128 * 1024;
@@ -49,6 +117,12 @@ impl Deref for ResponseBody {
   }
 }
 
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
 pub(crate) fn has_safe_transport(url: &Url) -> bool {
   url.scheme() == "https"
     || (url.scheme() == "http"
@@ -60,6 +134,12 @@ pub(crate) fn has_safe_transport(url: &Url) -> bool {
       })
 }
 
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
 pub(crate) fn validate_client_id(client_id: &str) -> Result<Box<str>, RathError> {
   let client_id = client_id.trim();
   if client_id.is_empty() {
@@ -68,6 +148,12 @@ pub(crate) fn validate_client_id(client_id: &str) -> Result<Box<str>, RathError>
   Ok(client_id.to_owned().into_boxed_str())
 }
 
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
 pub(crate) fn validate_secret(secret: &SecretString) -> Result<SecretString, RathError> {
   let secret = secret.expose_secret().trim();
   if secret.is_empty() {
@@ -109,10 +195,22 @@ pub(crate) fn build_basic_auth_header(
   Ok(value)
 }
 
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
 pub(crate) fn is_valid_access_token(token: &str) -> bool {
   !token.is_empty() && token.bytes().all(|byte| (0x21..=0x7E).contains(&byte))
 }
 
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
 pub(crate) fn parse_endpoint(value: Option<&str>, fallback: &str) -> Result<Url, RathError> {
   let url = Url::parse(value.unwrap_or(fallback))
     .map_err(|error| RathError::InvalidConfig(ConfigError::InvalidUrl(error)))?;
@@ -131,6 +229,12 @@ pub(crate) fn parse_endpoint(value: Option<&str>, fallback: &str) -> Result<Url,
   Ok(url)
 }
 
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
 pub(crate) fn parse_proxy_url(value: &SecretString) -> Result<Url, RathError> {
   let raw = value.expose_secret().trim();
   let Ok(url) = Url::parse(raw) else {
@@ -164,6 +268,12 @@ pub(crate) fn parse_proxy_url(value: &SecretString) -> Result<Url, RathError> {
   Ok(url)
 }
 
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
 pub(crate) fn build_http_client(proxy_url: Option<&SecretString>) -> Result<Client, RathError> {
   let mut builder = Client::builder()
     .redirect(reqwest::redirect::Policy::none())
@@ -191,6 +301,12 @@ pub(crate) fn build_http_client(proxy_url: Option<&SecretString>) -> Result<Clie
 }
 
 /// Parameters for building a pre-sized OAuth 2.0 / OIDC authorization URL without reallocations.
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
 pub(crate) struct AuthUrlParams<'a> {
   pub(crate) base: &'a Url,
   pub(crate) client_id: &'a str,
@@ -203,6 +319,12 @@ pub(crate) struct AuthUrlParams<'a> {
 }
 
 /// Builds an OAuth 2.0 / OIDC authorization URL using a pre-sized query buffer (zero reallocs).
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
 pub(crate) fn build_authorization_url(params: &AuthUrlParams<'_>) -> Result<Url, RathError> {
   let scope = params.scope.map(str::trim).filter(|s| !s.is_empty());
   let mut estimated = params.base.as_str().len()
@@ -250,6 +372,12 @@ pub(crate) fn build_authorization_url(params: &AuthUrlParams<'_>) -> Result<Url,
   Url::parse(&raw).map_err(|error| RathError::InvalidConfig(ConfigError::InvalidUrl(error)))
 }
 
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
 #[derive(Debug, Deserialize)]
 struct OAuthErrorPayload {
   error: String,
@@ -257,6 +385,12 @@ struct OAuthErrorPayload {
   error_description: Option<String>,
 }
 
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
 pub(crate) fn classify_oauth_error(
   code: &OAuthErrorCode,
   description: Option<String>,
@@ -305,6 +439,12 @@ pub(crate) fn classify_oauth_error(
   }
 }
 
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
 pub(crate) fn decode_oauth_200_error(kind: ProviderKind, encoded: &[u8]) -> Option<RathError> {
   let payload = serde_json::from_slice::<OAuthErrorPayload>(encoded).ok()?;
   if payload.error.is_empty() {
@@ -323,6 +463,12 @@ pub(crate) fn decode_oauth_200_error(kind: ProviderKind, encoded: &[u8]) -> Opti
   ))
 }
 
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
 pub(crate) fn is_rate_limited_403(headers: &HeaderMap) -> bool {
   headers.contains_key(header::RETRY_AFTER)
     || headers
@@ -331,6 +477,12 @@ pub(crate) fn is_rate_limited_403(headers: &HeaderMap) -> bool {
       .is_some_and(|value| value.trim() == "0")
 }
 
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
 pub(crate) fn map_error_status(
   status: StatusCode,
   headers: &HeaderMap,
@@ -360,6 +512,12 @@ pub(crate) fn map_error_status(
   }
 }
 
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
 pub(crate) async fn exchange_token(
   kind: ProviderKind,
   request: RequestBuilder,
@@ -494,6 +652,12 @@ impl ResponseBodyError {
     matches!(self, Self::ReadFailed(error) if error.is_timeout())
   }
 
+  #[cfg(any(
+    feature = "telegram",
+    feature = "yandex",
+    feature = "vkid",
+    feature = "github"
+  ))]
   pub(crate) const fn rath_error(&self) -> RathError {
     match self {
       Self::ReadFailed(_) => RathError::ProviderUnavailable,
@@ -570,6 +734,12 @@ pub(crate) fn append_response_chunk(
   Ok(())
 }
 
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
 pub(crate) fn split_scopes(scope: Option<&str>) -> Vec<String> {
   scope
     .map(|raw| {
@@ -606,7 +776,15 @@ pub(crate) fn trim_owned_non_empty(value: Option<String>) -> Option<String> {
   })
 }
 
-#[cfg(test)]
+#[cfg(all(
+  test,
+  any(
+    feature = "telegram",
+    feature = "yandex",
+    feature = "vkid",
+    feature = "github"
+  )
+))]
 mod tests {
   use std::{sync::Arc, time::Duration};
 

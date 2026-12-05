@@ -20,11 +20,11 @@ exclude = [
 
 [features]
 default = ["telegram", "yandex", "vkid", "github", "reqwest-rustls"]
-oidc = ["dep:jsonwebtoken", "dep:tokio", "dep:async-trait", "serde_json/raw_value"]
+oidc = ["dep:jsonwebtoken", "dep:tokio", "dep:async-trait", "dep:serde_json", "serde_json?/raw_value"]
 telegram = ["oidc"]
-yandex = []
-vkid = []
-github = []
+yandex = ["dep:serde_json"]
+vkid = ["dep:serde_json"]
+github = ["dep:serde_json"]
 reqwest-rustls = ["reqwest/rustls"]
 reqwest-native-tls = ["reqwest/native-tls"]
 socks = ["reqwest/socks"]
@@ -38,7 +38,7 @@ rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["gzip", "form", "query"] }
 secrecy = { version = "0.10", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", optional = true }
 sha2 = "0.11"
 thiserror = "2.0"
 tokio = { version = "1", features = ["sync"], optional = true }
@@ -46,6 +46,7 @@ tracing = "0.1"
 url = "2.5"
 
 [dev-dependencies]
+serde_json = "1.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
 
 [lints.rust]

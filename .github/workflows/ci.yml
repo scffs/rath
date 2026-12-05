@@ -56,6 +56,10 @@ jobs:
             args: --no-default-features --features vkid,reqwest-rustls
           - label: telegram-only
             args: --no-default-features --features telegram,reqwest-rustls
+          - label: oidc-only
+            args: --no-default-features --features oidc,reqwest-rustls
+          - label: no-default-features
+            args: --no-default-features
           - label: all-features
             args: --all-features
     steps:

@@ -137,9 +137,16 @@ impl JwksFetcher for HttpJwksFetcher {
 
     let encoded = read_response_body(response, JWKS_RESPONSE_MAX_BYTES)
       .await
-      .map_err(|error| match error {
-        ResponseBodyError::ReadFailed(_) => JwksFetchError::Unavailable,
-        ResponseBodyError::TooLarge => JwksFetchError::InvalidResponse,
+      .map_err(|error| {
+        warn!(
+          category = error.category(),
+          timeout = error.is_timeout(),
+          "JWKS response body could not be read"
+        );
+        match error {
+          ResponseBodyError::ReadFailed(_) => JwksFetchError::Unavailable,
+          ResponseBodyError::TooLarge => JwksFetchError::InvalidResponse,
+        }
       })?
       .to_vec();
 

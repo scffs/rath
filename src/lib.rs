@@ -35,6 +35,13 @@
 
 pub mod config;
 pub mod error;
+#[cfg(any(
+  feature = "oidc",
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
 mod http;
 #[cfg(feature = "oidc")]
 pub mod jwks;
@@ -42,7 +49,7 @@ pub mod pkce;
 mod providers;
 pub mod types;
 
-use std::{collections::HashMap, fmt};
+use std::fmt;
 
 #[cfg(feature = "vkid")]
 use secrecy::SecretString;
@@ -79,7 +86,7 @@ pub use crate::{
 /// Construct with [`Rath::builder`] or [`Rath::from_configs`]. Each provider's credentials,
 /// endpoint URLs, headers, and optional proxy are validated once at build time.
 pub struct Rath {
-  providers: HashMap<ProviderKind, Provider>,
+  providers: Vec<(ProviderKind, Provider)>,
 }
 
 impl fmt::Debug for Rath {
@@ -115,6 +122,12 @@ impl RathBuilder {
   }
 
   /// Registers any [`ProviderConfig`] (or typed config struct implementing `Into<ProviderConfig>`).
+  #[cfg(any(
+    feature = "telegram",
+    feature = "yandex",
+    feature = "vkid",
+    feature = "github"
+  ))]
   #[must_use]
   pub fn provider(mut self, config: impl Into<ProviderConfig>) -> Self {
     self.configs.push(config.into());
@@ -156,7 +169,45 @@ impl RathBuilder {
   /// duplicated, credentials are blank, endpoints or headers are invalid, or the HTTP client
   /// cannot be constructed.
   pub fn build(self) -> Result<Rath, RathError> {
-    Rath::build_with_client(self.configs, self.http_client)
+    #[cfg(not(any(
+      feature = "telegram",
+      feature = "yandex",
+      feature = "vkid",
+      feature = "github"
+    )))]
+    {
+      drop(self.http_client);
+      match self.configs.into_iter().next() {
+        None => Err(RathError::InvalidConfig(ConfigError::NoProviders)),
+        Some(config) => match config {},
+      }
+    }
+
+    #[cfg(any(
+      feature = "telegram",
+      feature = "yandex",
+      feature = "vkid",
+      feature = "github"
+    ))]
+    {
+      if self.configs.is_empty() {
+        return Err(RathError::InvalidConfig(ConfigError::NoProviders));
+      }
+
+      let mut direct_client = self.http_client;
+      let mut providers = Vec::with_capacity(self.configs.len());
+      for config in &self.configs {
+        let provider = Provider::from_config(config, &mut direct_client)?;
+        let kind = provider.kind();
+
+        if providers.iter().any(|(existing, _)| *existing == kind) {
+          return Err(RathError::InvalidConfig(ConfigError::DuplicateProvider));
+        }
+        providers.push((kind, provider));
+      }
+
+      Ok(Rath { providers })
+    }
   }
 }
 
@@ -175,7 +226,11 @@ impl Rath {
   pub fn from_configs(
     configs: impl IntoIterator<Item = ProviderConfig>,
   ) -> Result<Self, RathError> {
-    Self::build_with_client(configs, None)
+    RathBuilder {
+      configs: configs.into_iter().collect(),
+      http_client: None,
+    }
+    .build()
   }
 
   /// Builds a [`Rath`] client from `configs`, sharing `client` across direct providers.
@@ -186,30 +241,11 @@ impl Rath {
     configs: impl IntoIterator<Item = ProviderConfig>,
     client: reqwest::Client,
   ) -> Result<Self, RathError> {
-    Self::build_with_client(configs, Some(client))
-  }
-
-  fn build_with_client(
-    configs: impl IntoIterator<Item = ProviderConfig>,
-    mut direct_client: Option<reqwest::Client>,
-  ) -> Result<Self, RathError> {
-    let configs: Vec<ProviderConfig> = configs.into_iter().collect();
-    if configs.is_empty() {
-      return Err(RathError::InvalidConfig(ConfigError::NoProviders));
+    RathBuilder {
+      configs: configs.into_iter().collect(),
+      http_client: Some(client),
     }
-
-    let mut providers = HashMap::with_capacity(configs.len());
-
-    for config in &configs {
-      let provider = Provider::from_config(config, &mut direct_client)?;
-      let kind = provider.kind();
-
-      if providers.insert(kind, provider).is_some() {
-        return Err(RathError::InvalidConfig(ConfigError::DuplicateProvider));
-      }
-    }
-
-    Ok(Self { providers })
+    .build()
   }
 
   /// Returns all enabled providers in canonical [`ProviderKind::ALL`] order.
@@ -217,14 +253,17 @@ impl Rath {
   pub fn enabled_providers(&self) -> Vec<ProviderKind> {
     ProviderKind::ALL
       .into_iter()
-      .filter(|kind| self.providers.contains_key(kind))
+      .filter(|kind| self.is_enabled(*kind))
       .collect()
   }
 
   /// Reports whether `kind` is configured on this client.
   #[must_use]
   pub fn is_enabled(&self, kind: ProviderKind) -> bool {
-    self.providers.contains_key(&kind)
+    self
+      .providers
+      .iter()
+      .any(|(configured, _)| *configured == kind)
   }
 
   /// Generates fresh protocol tokens (`state`, `pkce_verifier`, and OIDC `nonce` for Telegram)
@@ -360,7 +399,11 @@ impl Rath {
   }
 
   fn provider(&self, kind: ProviderKind) -> Result<&Provider, RathError> {
-    self.providers.get(&kind).ok_or(RathError::ProviderNotFound)
+    self
+      .providers
+      .iter()
+      .find_map(|(configured, provider)| (*configured == kind).then_some(provider))
+      .ok_or(RathError::ProviderNotFound)
   }
 }
 

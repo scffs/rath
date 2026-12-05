@@ -22,13 +22,19 @@ use url::Url;
   feature = "vkid",
   feature = "github"
 ))]
-use crate::http::build_http_client;
+use crate::types::ProviderKind;
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
+use crate::{config::ProviderConfig, http::build_http_client};
 use crate::{
-  config::ProviderConfig,
   error::RathError,
   types::{
-    AuthorizationRequest, ExchangeRequest, ExchangeResult, ProviderKind, RefreshTokenRequest,
-    RevokeTokenRequest, TokenSet,
+    AuthorizationRequest, ExchangeRequest, ExchangeResult, RefreshTokenRequest, RevokeTokenRequest,
+    TokenSet,
   },
 };
 #[cfg(feature = "telegram")]
@@ -46,11 +52,16 @@ pub(crate) enum Provider {
 }
 
 impl Provider {
+  #[cfg(any(
+    feature = "telegram",
+    feature = "yandex",
+    feature = "vkid",
+    feature = "github"
+  ))]
   pub(crate) fn from_config(
     config: &ProviderConfig,
     direct_client: &mut Option<reqwest::Client>,
   ) -> Result<Self, RathError> {
-    let _ = direct_client;
     match config {
       #[cfg(feature = "telegram")]
       ProviderConfig::Telegram(cfg) => {
@@ -80,6 +91,12 @@ impl Provider {
     }
   }
 
+  #[cfg(any(
+    feature = "telegram",
+    feature = "yandex",
+    feature = "vkid",
+    feature = "github"
+  ))]
   pub(crate) const fn kind(&self) -> ProviderKind {
     match *self {
       #[cfg(feature = "telegram")]
@@ -98,15 +115,15 @@ impl Provider {
     request: AuthorizationRequest<'_>,
   ) -> Result<Url, RathError> {
     let _ = request;
-    match self {
+    match *self {
       #[cfg(feature = "telegram")]
-      Self::Telegram(provider) => provider.authorization_url(request),
+      Self::Telegram(ref provider) => provider.authorization_url(request),
       #[cfg(feature = "yandex")]
-      Self::Yandex(provider) => provider.authorization_url(request),
+      Self::Yandex(ref provider) => provider.authorization_url(request),
       #[cfg(feature = "vkid")]
-      Self::VkId(provider) => provider.authorization_url(request),
+      Self::VkId(ref provider) => provider.authorization_url(request),
       #[cfg(feature = "github")]
-      Self::Github(provider) => provider.authorization_url(request),
+      Self::Github(ref provider) => provider.authorization_url(request),
     }
   }
 
@@ -115,6 +132,22 @@ impl Provider {
     request: ExchangeRequest<'_>,
   ) -> Result<ExchangeResult, RathError> {
     let _ = request;
+    #[cfg(not(any(
+      feature = "telegram",
+      feature = "yandex",
+      feature = "vkid",
+      feature = "github"
+    )))]
+    {
+      let _ = self;
+      std::future::ready(Err(RathError::ProviderNotFound)).await
+    }
+    #[cfg(any(
+      feature = "telegram",
+      feature = "yandex",
+      feature = "vkid",
+      feature = "github"
+    ))]
     match self {
       #[cfg(feature = "telegram")]
       Self::Telegram(provider) => provider.authenticate(request).await,
