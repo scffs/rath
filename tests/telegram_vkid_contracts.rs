@@ -387,6 +387,13 @@ mod telegram_contracts {
       )
       .expect("start_authorization succeeds");
     assert!(flow.nonce.is_some());
+    assert!(!flow.url.as_str().contains("?&"));
+    assert!(
+      flow
+        .url
+        .query()
+        .is_some_and(|q| q.starts_with("response_type=code&"))
+    );
     let query: HashMap<_, _> = flow.url.query_pairs().into_owned().collect();
     assert_eq!(
       flow.url.origin().ascii_serialization(),
@@ -760,6 +767,10 @@ mod telegram_contracts {
       ),
       sign_rs256(
         Some("oidc-1"),
+        &json!({ "iss": "https://oauth.telegram.org", "sub": "u", "aud": "tg-bot-client", "exp": now + 300, "iat": now }),
+      ),
+      sign_rs256(
+        Some("oidc-1"),
         &json!({ "iss": "https://oauth.telegram.org", "sub": "   ", "aud": "tg-bot-client", "exp": now + 300, "iat": now, "nonce": nonce.as_str() }),
       ),
       sign_rs256(
@@ -862,6 +873,106 @@ mod telegram_contracts {
 
     server.await.expect("server completes");
   }
+
+  #[tokio::test]
+  async fn telegram_exchange_accepts_omitted_nonce_in_code_flow_and_rejects_mismatched_nonce() {
+    let now = now_unix();
+    let nonce = Nonce::generate();
+    let no_nonce_token = sign_rs256(
+      Some("oidc-1"),
+      &json!({
+        "iss": "https://oauth.telegram.org",
+        "sub": "tg-live-777",
+        "id": 777_u64,
+        "aud": "tg-bot-client",
+        "exp": now + 300,
+        "iat": now,
+        "name": "Pavel",
+        "preferred_username": "durov",
+      }),
+    );
+    let wrong_nonce_token = sign_rs256(
+      Some("oidc-1"),
+      &json!({
+        "iss": "https://oauth.telegram.org",
+        "sub": "tg-live-777",
+        "aud": "tg-bot-client",
+        "exp": now + 300,
+        "iat": now,
+        "nonce": "forged-other-nonce",
+      }),
+    );
+
+    let (addr, _, server) = spawn_sequential_server(vec![
+      json_response(
+        "200 OK",
+        &json!({
+          "access_token": "tg-live-tok",
+          "id_token": no_nonce_token,
+          "token_type": "Bearer",
+        })
+        .to_string(),
+      ),
+      json_response(
+        "200 OK",
+        &json!({
+          "access_token": "tg-live-tok-2",
+          "id_token": wrong_nonce_token,
+          "token_type": "Bearer",
+        })
+        .to_string(),
+      ),
+    ])
+    .await;
+
+    let auth = Rath::builder()
+      .telegram(
+        TelegramConfig::new("tg-bot-client", "tg-bot-secret")
+          .with_token_url(format!("http://{addr}/token"))
+          .with_jwks_fetcher(Arc::new(StaticJwksFetcher(live_shaped_telegram_jwks()))),
+      )
+      .build()
+      .expect("Telegram Rath builds");
+
+    let state = CsrfState::generate();
+    let pkce = PkcePair::generate();
+    let callback = CallbackCode::Telegram {
+      code: "tg-live-code".into(),
+    };
+    let exchanged = auth
+      .exchange(
+        ExchangeRequest::new(
+          &callback,
+          "https://trenivo.ru/api/v1/auth/telegram/callback",
+          &state,
+          pkce.verifier(),
+        )
+        .with_nonce(&nonce),
+      )
+      .await
+      .expect("PKCE code exchange succeeds when Telegram omits nonce from id_token");
+    assert_eq!(exchanged.identity.subject, "tg-live-777");
+    assert_eq!(exchanged.identity.provider_numeric_id, Some(777));
+    assert_eq!(exchanged.identity.display_name, "Pavel");
+
+    assert_eq!(
+      auth
+        .exchange(
+          ExchangeRequest::new(
+            &callback,
+            "https://trenivo.ru/api/v1/auth/telegram/callback",
+            &state,
+            pkce.verifier(),
+          )
+          .with_nonce(&nonce),
+        )
+        .await
+        .err(),
+      Some(RathError::InvalidIdentity)
+    );
+
+    server.await.expect("server completes");
+  }
 }
 
 #[cfg(feature = "vkid")]
@@ -913,6 +1024,12 @@ mod vkid_contracts {
           pkce.challenge(),
         ))
         .expect("VK ID auth URL builds");
+      assert!(!url.as_str().contains("?&"));
+      assert!(
+        url
+          .query()
+          .is_some_and(|q| q.starts_with("response_type=code&"))
+      );
       let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
       assert_eq!(url.origin().ascii_serialization(), "https://id.vk.ru");
       assert_eq!(url.path(), "/authorize");
