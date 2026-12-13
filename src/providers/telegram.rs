@@ -184,7 +184,9 @@ impl TelegramProvider {
     .await?;
 
     let token = decode_token_response(&body)?;
-    let identity = self.verify_id_token(&token.id_token, nonce).await?;
+    let identity = self
+      .verify_id_token_claims(&token.id_token, nonce, false)
+      .await?;
     let tokens = TokenSet {
       access_token: cow_to_secret(token.access_token),
       token_type: token.token_type.into_owned(),
@@ -202,6 +204,15 @@ impl TelegramProvider {
     &self,
     id_token: &str,
     nonce: &Nonce,
+  ) -> Result<VerifiedIdentity, RathError> {
+    self.verify_id_token_claims(id_token, nonce, true).await
+  }
+
+  async fn verify_id_token_claims(
+    &self,
+    id_token: &str,
+    nonce: &Nonce,
+    require_nonce: bool,
   ) -> Result<VerifiedIdentity, RathError> {
     let header = decode_header(id_token).map_err(|_| RathError::InvalidIdentity)?;
     let validation = self
@@ -223,7 +234,12 @@ impl TelegramProvider {
       })?
       .claims;
 
-    validate_claims(&claims, self.client_id.as_ref(), nonce.as_str())?;
+    validate_claims(
+      &claims,
+      self.client_id.as_ref(),
+      nonce.as_str(),
+      require_nonce,
+    )?;
     let name = trim_owned_non_empty(claims.name);
     let given_name = trim_owned_non_empty(claims.given_name);
     let family_name = trim_owned_non_empty(claims.family_name);
@@ -353,7 +369,8 @@ struct TelegramClaims {
   _expires_at: u64,
   #[serde(rename = "iat")]
   _issued_at: u64,
-  nonce: String,
+  #[serde(default)]
+  nonce: Option<String>,
   #[serde(default)]
   azp: Option<String>,
   #[serde(default)]
@@ -376,6 +393,7 @@ fn validate_claims(
   claims: &TelegramClaims,
   client_id: &str,
   expected_nonce: &str,
+  require_nonce: bool,
 ) -> Result<(), RathError> {
   let audience_matches = match &claims.aud {
     TelegramAudience::Single(audience) => audience == client_id,
@@ -390,7 +408,10 @@ fn validate_claims(
     .azp
     .as_deref()
     .is_none_or(|authorized_party| authorized_party == client_id);
-  let nonce_matches = claims.nonce == expected_nonce;
+  let nonce_matches = match claims.nonce.as_deref() {
+    Some(actual) => actual == expected_nonce,
+    None => !require_nonce,
+  };
   let subject_valid =
     !claims.sub.trim().is_empty() && claims.sub.len() <= 255 && claims.sub.is_ascii();
 

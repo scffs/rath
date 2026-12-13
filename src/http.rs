@@ -347,7 +347,8 @@ pub(crate) fn build_authorization_url(params: &AuthUrlParams<'_>) -> Result<Url,
   });
 
   {
-    let mut serializer = form_urlencoded::Serializer::new(&mut raw);
+    let query_start = raw.len();
+    let mut serializer = form_urlencoded::Serializer::for_suffix(&mut raw, query_start);
     serializer
       .append_pair("response_type", "code")
       .append_pair("client_id", params.client_id)
@@ -800,12 +801,14 @@ mod tests {
   };
 
   use super::{
-    ResponseBody, ResponseBodyError, append_response_chunk, classify_oauth_error,
-    decode_oauth_200_error, exchange_token, is_rate_limited_403, map_error_status, parse_endpoint,
-    parse_proxy_url, read_response_body, validate_client_id, validate_secret,
+    AuthUrlParams, ResponseBody, ResponseBodyError, append_response_chunk, build_authorization_url,
+    classify_oauth_error, decode_oauth_200_error, exchange_token, is_rate_limited_403,
+    map_error_status, parse_endpoint, parse_proxy_url, read_response_body, validate_client_id,
+    validate_secret,
   };
   use crate::{
     error::{ConfigError, OAuthErrorCode, RathError},
+    pkce::{CsrfState, Nonce, PkcePair},
     types::ProviderKind,
   };
 
@@ -919,6 +922,52 @@ mod tests {
     assert_eq!(
       ResponseBodyError::TooLarge.rath_error(),
       RathError::InvalidProviderResponse
+    );
+  }
+
+  #[test]
+  fn build_authorization_url_omits_empty_query_separators() {
+    let state = CsrfState::generate();
+    let pkce = PkcePair::generate();
+    let nonce = Nonce::generate();
+    let clean_base = url::Url::parse("https://id.vk.ru/authorize").expect("valid base url");
+    let built = build_authorization_url(&AuthUrlParams {
+      base: &clean_base,
+      client_id: "54780036",
+      redirect_uri: "https://trenivo.ru/api/v1/auth/vkid/callback",
+      scope: None,
+      state: &state,
+      pkce_challenge: Some(pkce.challenge()),
+      nonce: Some(&nonce),
+      extra_params: &[("provider", "vkid"), ("prompt", "login")],
+    })
+    .expect("authorization url builds");
+    assert!(!built.as_str().contains("?&"));
+    assert!(
+      built
+        .query()
+        .is_some_and(|query| query.starts_with("response_type=code&"))
+    );
+
+    let query_base =
+      url::Url::parse("https://provider.example/authorize?mode=web").expect("valid query base url");
+    let appended = build_authorization_url(&AuthUrlParams {
+      base: &query_base,
+      client_id: "cid",
+      redirect_uri: "https://app.example/cb",
+      scope: Some("openid profile"),
+      state: &state,
+      pkce_challenge: None,
+      nonce: None,
+      extra_params: &[],
+    })
+    .expect("appended authorization url builds");
+    assert!(!appended.as_str().contains("?&"));
+    assert!(!appended.as_str().contains("&&"));
+    assert!(
+      appended
+        .query()
+        .is_some_and(|query| query.starts_with("mode=web&response_type=code&"))
     );
   }
 
