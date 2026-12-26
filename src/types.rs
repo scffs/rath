@@ -428,6 +428,17 @@ impl fmt::Debug for AuthorizationFlow {
   }
 }
 
+pub(crate) fn validate_vkid_device_id(device_id: Option<&str>) -> Result<&str, RathError> {
+  const MAX_DEVICE_ID_BYTES: usize = 1024;
+  device_id
+    .filter(|value| {
+      value.len() <= MAX_DEVICE_ID_BYTES
+        && !value.trim().is_empty()
+        && !value.chars().any(char::is_control)
+    })
+    .ok_or(RathError::InvalidFlow)
+}
+
 /// Authorization code and provider-specific callback parameters returned by the upstream redirect.
 ///
 /// Sensitive fields (`code`, `device_id`) are redacted from `Debug` output.
@@ -531,7 +542,8 @@ impl CallbackOutcome {
 ///
 /// # Errors
 /// Returns [`RathError::InvalidFlow`] for repeated callback fields, conflicting
-/// `code` and `error`, or a success response without a code and valid state.
+/// `code` and `error`, a success response without a code and valid state,
+/// or a successful VK ID redirect without a valid device ID.
 pub fn parse_callback<I, K, V>(
   provider: ProviderKind,
   params: I,
@@ -628,9 +640,7 @@ where
     ProviderKind::Yandex => CallbackCode::Yandex { code },
     ProviderKind::VkId => CallbackCode::VkId {
       code,
-      device_id: device_id
-        .filter(|v| !v.as_ref().is_empty())
-        .map(|v| v.as_ref().to_owned()),
+      device_id: Some(validate_vkid_device_id(device_id.as_ref().map(AsRef::as_ref))?.to_owned()),
     },
     ProviderKind::Github => CallbackCode::Github { code },
   };

@@ -13,7 +13,7 @@ use crate::{
   http::{
     AuthUrlParams, build_authorization_url, build_basic_auth_header, decode_oauth_200_error,
     exchange_token, is_valid_access_token, parse_endpoint, split_scopes, trim_owned_non_empty,
-    validate_client_id, validate_secret,
+    validate_client_id, validate_refresh_token, validate_secret,
   },
   jwks::{HttpJwksFetcher, JwksResolver},
   pkce::Nonce,
@@ -168,7 +168,7 @@ impl TelegramProvider {
     let CallbackCode::Telegram { code } = request.callback else {
       return Err(RathError::InvalidFlow);
     };
-    if code.is_empty() {
+    if code.trim().is_empty() {
       return Err(RathError::InvalidFlow);
     }
     let nonce = request.nonce.ok_or(RathError::InvalidFlow)?;
@@ -328,6 +328,7 @@ const fn jwt_error_category(kind: &ErrorKind) -> &'static str {
 
 #[derive(Deserialize)]
 struct TelegramTokenResponse<'a> {
+  error: Option<serde::de::IgnoredAny>,
   #[serde(borrow)]
   access_token: Cow<'a, str>,
   #[serde(borrow)]
@@ -343,7 +344,7 @@ struct TelegramTokenResponse<'a> {
 }
 
 fn decode_token_response(encoded: &[u8]) -> Result<TelegramTokenResponse<'_>, RathError> {
-  let Ok(token) = serde_json::from_slice::<TelegramTokenResponse<'_>>(encoded) else {
+  let Ok(mut token) = serde_json::from_slice::<TelegramTokenResponse<'_>>(encoded) else {
     if let Some(error) = decode_oauth_200_error(ProviderKind::Telegram, encoded) {
       return Err(error);
     }
@@ -351,13 +352,15 @@ fn decode_token_response(encoded: &[u8]) -> Result<TelegramTokenResponse<'_>, Ra
     return Err(RathError::InvalidProviderResponse);
   };
 
-  if !is_valid_access_token(&token.access_token)
+  if token.error.is_some()
+    || !is_valid_access_token(&token.access_token)
     || token.id_token.is_empty()
     || !token.token_type.eq_ignore_ascii_case("Bearer")
   {
     return Err(RathError::InvalidProviderResponse);
   }
 
+  validate_refresh_token(&mut token.refresh_token)?;
   Ok(token)
 }
 

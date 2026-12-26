@@ -842,6 +842,14 @@ mod telegram_contracts {
         r#"{"access_token":"bad token","id_token":"id","token_type":"Bearer"}"#,
       ),
       json_response("200 OK", "not-json"),
+      json_response(
+        "200 OK",
+        r#"{"access_token":"t","token_type":"Bearer","id_token":"id","refresh_token":"bad token"}"#,
+      ),
+      json_response(
+        "200 OK",
+        r#"{"access_token":"t","token_type":"Bearer","id_token":"id","error":"invalid_grant"}"#,
+      ),
       json_response("400 Bad Request", r#"{"error":"invalid_client"}"#),
     ])
     .await;
@@ -859,9 +867,7 @@ mod telegram_contracts {
     let pkce = PkcePair::generate();
     let nonce = Nonce::generate();
 
-    let empty_cb = CallbackCode::Telegram {
-      code: String::new(),
-    };
+    let empty_cb = CallbackCode::Telegram { code: "  ".into() };
     assert_eq!(
       auth
         .exchange(
@@ -892,6 +898,8 @@ mod telegram_contracts {
         status: Some(200),
       },
       RathError::ProviderUnavailable,
+      RathError::InvalidProviderResponse,
+      RathError::InvalidProviderResponse,
       RathError::InvalidProviderResponse,
       RathError::InvalidProviderResponse,
       RathError::InvalidProviderResponse,
@@ -1496,8 +1504,10 @@ mod vkid_contracts {
 
   #[tokio::test]
   async fn vkid_exchange_rejects_invalid_flow_inputs_before_network() {
+    let (addr, requests, server) =
+      spawn_sequential_server(vec![json_response("400 Bad Request", "{}")]).await;
     let auth = Rath::builder()
-      .vkid(VkIdConfig::new("51800001"))
+      .vkid(VkIdConfig::new("51800001").with_token_url(format!("http://{addr}/token")))
       .build()
       .expect("VK ID builds");
     let state = valid_vkid_state();
@@ -1509,7 +1519,7 @@ mod vkid_contracts {
       device_id: None,
     };
     let empty_code = CallbackCode::VkId {
-      code: String::new(),
+      code: "  ".to_owned(),
       device_id: Some("d".into()),
     };
     let valid_cb = CallbackCode::VkId {
@@ -1541,6 +1551,8 @@ mod vkid_contracts {
     ] {
       assert_eq!(auth.exchange(req).await.err(), Some(RathError::InvalidFlow));
     }
+    server.abort();
+    assert!(requests.lock().expect("requests").is_empty());
   }
 
   #[tokio::test]
@@ -1575,6 +1587,16 @@ mod vkid_contracts {
         &json!({"access_token":"t","user_id":0,"state":state.as_str()}).to_string(),
       ),
       json_response("200 OK", "bad-json"),
+      json_response(
+        "200 OK",
+        &json!({"access_token":"t","refresh_token":"bad token","user_id":1,"state":state.as_str()})
+          .to_string(),
+      ),
+      json_response(
+        "200 OK",
+        &json!({"access_token":"t","error":"invalid_grant","user_id":1,"state":state.as_str()})
+          .to_string(),
+      ),
     ])
     .await;
 
@@ -1611,6 +1633,8 @@ mod vkid_contracts {
         description: Some("denied".into()),
       },
       RathError::InvalidFlow,
+      RathError::InvalidProviderResponse,
+      RathError::InvalidProviderResponse,
       RathError::InvalidProviderResponse,
       RathError::InvalidProviderResponse,
       RathError::InvalidProviderResponse,
@@ -1654,6 +1678,12 @@ mod vkid_contracts {
       json_response("200 OK", r#"{"access_token":"t","token_type":"MAC"}"#),
       json_response("200 OK", r#"{"error":"slow_down"}"#),
       json_response("200 OK", "bad-json"),
+      json_response(
+        "200 OK",
+        r#"{"access_token":"t","refresh_token":"bad token"}"#,
+      ),
+      json_response("200 OK", r#"{"access_token":"t","error":"invalid_grant"}"#),
+      json_response("200 OK", r#"{"access_token":"t","refresh_token":""}"#),
     ])
     .await;
 
@@ -1699,6 +1729,8 @@ mod vkid_contracts {
       (false, RathError::InvalidProviderResponse),
       (false, RathError::ProviderUnavailable),
       (false, RathError::InvalidProviderResponse),
+      (false, RathError::InvalidProviderResponse),
+      (false, RathError::InvalidProviderResponse),
     ] {
       let mut req = RefreshTokenRequest::new(ProviderKind::VkId, &ref_tok).with_device_id("dev-9");
       if with_state {
@@ -1707,6 +1739,11 @@ mod vkid_contracts {
       assert_eq!(auth.refresh_token(req).await.err(), Some(want));
     }
 
+    let without_refresh = auth
+      .refresh_token(RefreshTokenRequest::new(ProviderKind::VkId, &ref_tok).with_device_id("dev-9"))
+      .await
+      .expect("empty refresh token is absent");
+    assert!(without_refresh.refresh_token.is_none());
     server.await.expect("server completes");
 
     let reqs = captured.lock().expect("captured lock");
@@ -1737,6 +1774,9 @@ mod vkid_contracts {
       raw_response("200 OK", "Content-Type: text/html\r\n", "<html>oops</html>"),
       json_response("200 OK", "{}"),
       json_response("200 OK", r#"{"response":2}"#),
+      raw_response("200 OK", "", ""),
+      json_response("202 Accepted", r#"{"response":1}"#),
+      raw_response("202 Accepted", "", ""),
     ])
     .await;
 
@@ -1793,13 +1833,19 @@ mod vkid_contracts {
     );
 
     auth.logout_vkid(&acc_tok).await.expect("logout succeeds");
-    for _ in 0..3 {
+    for _ in 0..5 {
       assert_eq!(
         auth.logout_vkid(&acc_tok).await,
         Err(RathError::InvalidProviderResponse)
       );
     }
 
+    assert_eq!(
+      auth
+        .revoke_token(RevokeTokenRequest::new(ProviderKind::VkId, &acc_tok))
+        .await,
+      Err(RathError::InvalidProviderResponse)
+    );
     server.await.expect("server completes");
 
     let reqs = captured.lock().expect("captured lock");

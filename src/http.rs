@@ -210,6 +210,23 @@ pub(crate) fn is_valid_access_token(token: &str) -> bool {
   feature = "vkid",
   feature = "github"
 ))]
+pub(crate) fn validate_refresh_token<T: AsRef<str>>(
+  token: &mut Option<T>,
+) -> Result<(), RathError> {
+  match token.as_ref().map(AsRef::as_ref) {
+    Some("") => *token = None,
+    Some(value) if !is_valid_access_token(value) => return Err(RathError::InvalidProviderResponse),
+    _ => {}
+  }
+  Ok(())
+}
+
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
 pub(crate) fn parse_endpoint(value: Option<&str>, fallback: &str) -> Result<Url, RathError> {
   let url = Url::parse(value.unwrap_or(fallback))
     .map_err(|error| RathError::InvalidConfig(ConfigError::InvalidUrl(error)))?;
@@ -540,6 +557,10 @@ pub(crate) async fn exchange_token(
     return Err(map_error_status(status, &body));
   }
 
+  // An accepted (202) or partial response cannot confirm token issuance or revocation.
+  if !matches!(status, StatusCode::OK | StatusCode::NO_CONTENT) {
+    return Err(RathError::InvalidProviderResponse);
+  }
   read_response_body(response, TOKEN_RESPONSE_MAX_BYTES)
     .await
     .map_err(|error| {

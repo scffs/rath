@@ -945,8 +945,11 @@ mod yandex_contracts {
   #[tokio::test]
   async fn yandex_error_mappings_and_chunked_bodies() {
     let server = MockServer::spawn(vec![
-      MockResponse::status_json("400 Bad Request", r#"{"error":"basic_auth_required"}"#),
-      MockResponse::status_json("400 Bad Request", r#"{"error":"malformed_authorization"}"#),
+      MockResponse::status_json("400 Bad Request", r#"{"error":"Basic auth required"}"#),
+      MockResponse::status_json(
+        "400 Bad Request",
+        r#"{"error":"Malformed Authorization header"}"#,
+      ),
       MockResponse::json(r#"{"error":"invalid_scope"}"#),
       MockResponse::status_json("400 Bad Request", r#"{"error":"invalid_grant"}"#),
       MockResponse::json(r#"{"error":"access_denied","error_description":"Nope"}"#),
@@ -954,6 +957,10 @@ mod yandex_contracts {
       MockResponse::status_json("429 Too Many Requests", "x".repeat(70_000)),
       MockResponse::json(r#"{"access_token":"redeemed"}"#),
       MockResponse::status_json("503 Service Unavailable", "profile offline"),
+      MockResponse::status_json("408 Request Timeout", ""),
+      MockResponse::json(r#"{"access_token":"redeemed"}"#),
+      MockResponse::status_json("408 Request Timeout", ""),
+      MockResponse::json(r#"{"access_token":"mixed","error":"invalid_grant"}"#),
       MockResponse::json(r#"{"access_token":"bad\u0007token"}"#),
       MockResponse::json(r#"{"access_token":"tok","token_type":"Basic"}"#),
       MockResponse::json(r#"{"access_token":"tok","refresh_token":"bad\u0007ref"}"#),
@@ -998,6 +1005,7 @@ mod yandex_contracts {
     let cb = CallbackCode::Yandex {
       code: "c".to_owned(),
     };
+    let request = ExchangeRequest::new(&cb, REDIRECT_URI, &state, pkce.verifier());
     for expected in [
       RathError::InvalidConfig(ConfigError::ClientRejected),
       RathError::InvalidConfig(ConfigError::ClientRejected),
@@ -1012,32 +1020,19 @@ mod yandex_contracts {
       RathError::ProviderUnavailable,
       RathError::ProviderUnavailable,
       RathError::AuthorizationRestartRequired,
+      RathError::ProviderUnavailable,
+      RathError::AuthorizationRestartRequired,
+      RathError::InvalidProviderResponse,
       RathError::InvalidProviderResponse,
       RathError::InvalidProviderResponse,
       RathError::InvalidProviderResponse,
       RathError::InvalidProviderResponse,
     ] {
-      assert_eq!(
-        auth
-          .exchange(ExchangeRequest::new(
-            &cb,
-            REDIRECT_URI,
-            &state,
-            pkce.verifier(),
-          ))
-          .await
-          .err(),
-        Some(expected)
-      );
+      assert_eq!(auth.exchange(request).await.err(), Some(expected));
     }
 
     let chunked = auth
-      .exchange(ExchangeRequest::new(
-        &cb,
-        REDIRECT_URI,
-        &state,
-        pkce.verifier(),
-      ))
+      .exchange(request)
       .await
       .expect("chunked Yandex exchange");
     assert_eq!(chunked.identity.subject, "chunk-1");
@@ -1622,6 +1617,7 @@ mod github_contracts {
       MockResponse::json(r#"{"access_token": "tok", "token_type": "MAC"}"#),
       MockResponse::json(r#"{"access_token": "tok", "refresh_token": "bad\u0007ref"}"#),
       MockResponse::json("not-json"),
+      MockResponse::json(r#"{"access_token":"mixed","error":"bad_verification_code"}"#),
     ])
     .await;
 
@@ -1670,6 +1666,7 @@ mod github_contracts {
         description: Some("Denied".to_owned()),
       },
       RathError::ProviderUnavailable,
+      RathError::InvalidProviderResponse,
       RathError::InvalidProviderResponse,
       RathError::InvalidProviderResponse,
       RathError::InvalidProviderResponse,

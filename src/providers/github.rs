@@ -15,7 +15,7 @@ use crate::{
   http::{
     AuthUrlParams, build_authorization_url, decode_oauth_200_error, exchange_token,
     fetch_user_info, is_valid_access_token, parse_endpoint, split_scopes, trim_non_empty,
-    validate_client_id, validate_secret, validate_user_agent,
+    validate_client_id, validate_refresh_token, validate_secret, validate_user_agent,
   },
   types::{
     AuthorizationRequest, AuthorizationStart, CallbackCode, ExchangeRequest, ExchangeResult,
@@ -213,7 +213,7 @@ impl GithubProvider {
     request: RefreshTokenRequest<'_>,
   ) -> Result<TokenSet, RathError> {
     let refresh_token = request.refresh_token.expose_secret();
-    if refresh_token.trim().is_empty() {
+    if !is_valid_access_token(refresh_token) {
       return Err(RathError::InvalidFlow);
     }
 
@@ -252,6 +252,7 @@ impl GithubProvider {
 
 #[derive(Debug, Deserialize)]
 struct GithubTokenResponse<'a> {
+  error: Option<serde::de::IgnoredAny>,
   access_token: String,
   #[serde(default)]
   token_type: Option<String>,
@@ -273,7 +274,8 @@ fn decode_token_response(encoded: &[u8]) -> Result<GithubTokenResponse<'_>, Rath
     warn!("GitHub token response could not be decoded");
     return Err(RathError::InvalidProviderResponse);
   };
-  if !is_valid_access_token(&token.access_token)
+  if token.error.is_some()
+    || !is_valid_access_token(&token.access_token)
     || token
       .token_type
       .as_deref()
@@ -281,13 +283,7 @@ fn decode_token_response(encoded: &[u8]) -> Result<GithubTokenResponse<'_>, Rath
   {
     return Err(RathError::InvalidProviderResponse);
   }
-  if let Some(ref refresh) = token.refresh_token {
-    if refresh.is_empty() {
-      token.refresh_token = None;
-    } else if !is_valid_access_token(refresh) {
-      return Err(RathError::InvalidProviderResponse);
-    }
-  }
+  validate_refresh_token(&mut token.refresh_token)?;
   Ok(token)
 }
 
