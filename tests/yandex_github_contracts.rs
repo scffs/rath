@@ -1571,6 +1571,9 @@ mod github_contracts {
       .with_header("x-ratelimit-remaining", "12"),
       MockResponse::json(r#"{"access_token": "tok"}"#),
       MockResponse::status_json("403 Forbidden", r#"{"message":"Resource not accessible"}"#),
+      MockResponse::json(r#"{"access_token": "tok"}"#),
+      MockResponse::status_json("401 Unauthorized", r#"{"message":"Bad credentials"}"#)
+        .with_header("x-ratelimit-remaining", "0"),
       MockResponse::json(r#"{"error": "application_suspended"}"#),
       MockResponse::json(r#"{"error": "incorrect_client_credentials"}"#),
       MockResponse::json(r#"{"error": "bad_verification_code"}"#),
@@ -1613,6 +1616,10 @@ mod github_contracts {
       RathError::ProviderRejected {
         code: None,
         status: Some(403),
+      },
+      RathError::ProviderRejected {
+        code: None,
+        status: Some(401),
       },
       RathError::InvalidConfig(ConfigError::ClientRejected),
       RathError::InvalidConfig(ConfigError::ClientRejected),

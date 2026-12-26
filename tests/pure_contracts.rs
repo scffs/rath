@@ -295,6 +295,14 @@ fn callback_rejects_ambiguous_responses() {
       "{extra:?}"
     );
   }
+  let duplicate_device = valid
+    .into_iter()
+    .chain([("device_id", "a"), ("device_id", "b")]);
+  assert_eq!(
+    parse_callback(ProviderKind::VkId, duplicate_device.clone()),
+    Err(RathError::InvalidFlow)
+  );
+  assert!(parse_callback(ProviderKind::Github, duplicate_device).is_ok());
 }
 
 #[test]
