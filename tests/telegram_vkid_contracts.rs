@@ -386,7 +386,9 @@ mod telegram_contracts {
         "https://app.example/auth/telegram/callback",
       )
       .expect("start_authorization succeeds");
-    assert!(flow.nonce.is_some());
+    let debug = format!("{flow:?}");
+    assert!(!debug.contains(flow.state.as_str()));
+    assert!(!debug.contains(flow.nonce.as_ref().expect("Telegram nonce").as_str()));
     assert!(!flow.url.as_str().contains("?&"));
     assert!(
       flow

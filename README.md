@@ -73,7 +73,7 @@ fn start_login(auth: &Rath) -> Result<(), rath::RathError> {
     "https://app.example/auth/vkid/callback",
   )?;
 
-  println!("Redirect user to: {}", flow.url);
+  // Return an HTTP redirect to flow.url. Keep the query string out of logs.
   Ok(())
 }
 ```
@@ -85,7 +85,7 @@ Use `RathBuilder::http_client(reqwest::Client)` to reuse an existing application
 ```rust
 use rath::{
   CsrfState, ExchangeRequest, ExchangeResult, Nonce, PkceVerifier, ProviderKind, Rath,
-  parse_callback,
+  parse_callback_with_state,
 };
 
 async fn finish_login(
@@ -95,11 +95,8 @@ async fn finish_login(
   pkce_verifier: &PkceVerifier,
   nonce: Option<&Nonce>,
 ) -> Result<ExchangeResult, rath::RathError> {
-  let (callback, returned_state) =
-    parse_callback(ProviderKind::VkId, query_pairs.iter().copied())?.into_result()?;
-  if &returned_state != expected_state {
-    return Err(rath::RathError::InvalidFlow);
-  }
+  let callback =
+    parse_callback_with_state(ProviderKind::VkId, query_pairs.iter().copied(), expected_state)?;
 
   let mut request = ExchangeRequest::new(
     &callback,

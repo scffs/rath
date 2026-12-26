@@ -420,7 +420,7 @@ impl fmt::Debug for AuthorizationFlow {
   fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
     formatter
       .debug_struct("AuthorizationFlow")
-      .field("url", &self.url.as_str())
+      .field("url", &&self.url[..url::Position::AfterPath])
       .field("state", &self.state)
       .field("pkce_verifier", &self.pkce_verifier)
       .field("nonce", &self.nonce)
@@ -526,9 +526,12 @@ impl CallbackOutcome {
 /// Parses raw callback query pairs (`code`, `state`, `device_id`, `error`, `error_description`)
 /// into a classified [`CallbackOutcome`].
 ///
+/// This does not compare the returned state to your stored flow. Use
+/// [`parse_callback_with_state`] to check it, including on provider errors.
+///
 /// # Errors
-/// Returns [`RathError::InvalidFlow`] when neither `error` nor both non-empty `code` and valid
-/// `state` are present.
+/// Returns [`RathError::InvalidFlow`] for repeated callback fields, conflicting
+/// `code` and `error`, or a success response without a code and valid state.
 pub fn parse_callback<I, K, V>(
   provider: ProviderKind,
   params: I,
@@ -538,28 +541,72 @@ where
   K: AsRef<str>,
   V: AsRef<str>,
 {
-  let mut code: Option<String> = None;
-  let mut state: Option<String> = None;
-  let mut device_id: Option<String> = None;
-  let mut error: Option<String> = None;
-  let mut description: Option<String> = None;
+  parse_callback_inner(provider, params, None)
+}
+
+/// Validates the state of a successful or failed redirect before returning its code or error.
+///
+/// Pass the original query pairs, preserving duplicates, and the state stored at login start.
+///
+/// # Errors
+/// Returns [`RathError::InvalidFlow`] for malformed callbacks or missing or mismatched state.
+/// Valid errors are mapped to [`RathError::UserDenied`] or [`RathError::ProviderRejected`].
+pub fn parse_callback_with_state<I, K, V>(
+  provider: ProviderKind,
+  params: I,
+  expected_state: &CsrfState,
+) -> Result<CallbackCode, RathError>
+where
+  I: IntoIterator<Item = (K, V)>,
+  K: AsRef<str>,
+  V: AsRef<str>,
+{
+  let (callback, _) =
+    parse_callback_inner(provider, params, Some(expected_state))?.into_result()?;
+  Ok(callback)
+}
+
+fn parse_callback_inner<I, K, V>(
+  provider: ProviderKind,
+  params: I,
+  expected_state: Option<&CsrfState>,
+) -> Result<CallbackOutcome, RathError>
+where
+  I: IntoIterator<Item = (K, V)>,
+  K: AsRef<str>,
+  V: AsRef<str>,
+{
+  let (mut code, mut state, mut device_id, mut error, mut description) =
+    (None, None, None, None, None);
 
   for (key, value) in params {
-    let val = value.as_ref();
-    match key.as_ref() {
-      "code" if !val.is_empty() => code = Some(val.to_owned()),
-      "state" if !val.is_empty() => state = Some(val.to_owned()),
-      "device_id" if !val.is_empty() => device_id = Some(val.to_owned()),
-      "error" if !val.is_empty() => error = Some(val.to_owned()),
-      "error_description" if !val.trim().is_empty() => {
-        description = Some(val.trim().to_owned());
-      }
-      _ => {}
+    let field = match key.as_ref() {
+      "code" => &mut code,
+      "state" => &mut state,
+      "device_id" if provider == ProviderKind::VkId => &mut device_id,
+      "error" => &mut error,
+      "error_description" => &mut description,
+      _ => continue,
+    };
+    if field.replace(value).is_some() {
+      return Err(RathError::InvalidFlow);
     }
   }
 
-  if let Some(error_code) = error {
-    let parsed = OAuthErrorCode::from_wire(&error_code);
+  let state = state.map(|s| CsrfState::new(s.as_ref())).transpose()?;
+  if expected_state.is_some() && state.as_ref() != expected_state {
+    return Err(RathError::InvalidFlow);
+  }
+  if let Some(error_code) = error.filter(|e| !e.as_ref().is_empty()) {
+    if code.is_some() {
+      return Err(RathError::InvalidFlow);
+    }
+    let parsed = OAuthErrorCode::from_wire(error_code.as_ref());
+    let description = description
+      .as_ref()
+      .map(|d| d.as_ref().trim())
+      .filter(|s| !s.is_empty())
+      .map(str::to_owned);
     return Ok(if parsed == OAuthErrorCode::AccessDenied {
       CallbackOutcome::Denied { description }
     } else {
@@ -570,12 +617,21 @@ where
     });
   }
 
-  let code = code.ok_or(RathError::InvalidFlow)?;
-  let state = CsrfState::new(state.ok_or(RathError::InvalidFlow)?)?;
+  let code = code
+    .filter(|v| !v.as_ref().trim().is_empty())
+    .ok_or(RathError::InvalidFlow)?
+    .as_ref()
+    .to_owned();
+  let state = state.ok_or(RathError::InvalidFlow)?;
   let callback = match provider {
     ProviderKind::Telegram => CallbackCode::Telegram { code },
     ProviderKind::Yandex => CallbackCode::Yandex { code },
-    ProviderKind::VkId => CallbackCode::VkId { code, device_id },
+    ProviderKind::VkId => CallbackCode::VkId {
+      code,
+      device_id: device_id
+        .filter(|v| !v.as_ref().is_empty())
+        .map(|v| v.as_ref().to_owned()),
+    },
     ProviderKind::Github => CallbackCode::Github { code },
   };
 

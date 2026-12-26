@@ -78,6 +78,7 @@ pub use crate::{
     ExchangeRequest, ExchangeResult, GithubPrompt, ProviderKind, RefreshTokenRequest,
     RevokeTokenRequest, TelegramSigningAlg, TokenSet, UnknownProvider, UnknownVkIdService,
     VerifiedIdentity, VkIdPrompt, VkIdScheme, VkIdService, YandexDomain, parse_callback,
+    parse_callback_with_state,
   },
 };
 
