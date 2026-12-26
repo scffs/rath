@@ -125,6 +125,7 @@ struct BarrierFetcher {
   release: Notify,
   responses: StdMutex<VecDeque<Result<JwksFetch, JwksFetchError>>>,
   block_on_call: usize,
+  age: Duration,
 }
 
 impl BarrierFetcher {
@@ -135,6 +136,7 @@ impl BarrierFetcher {
       release: Notify::new(),
       responses: StdMutex::new(responses.into()),
       block_on_call,
+      age: Duration::ZERO,
     }
   }
 
@@ -157,6 +159,13 @@ impl JwksFetcher for BarrierFetcher {
       .expect("barrier responses lock")
       .pop_front()
       .expect("barrier JWKS response must exist")
+  }
+
+  async fn fetch_with_age(
+    &self,
+    etag: Option<String>,
+  ) -> Result<(JwksFetch, Duration), JwksFetchError> {
+    self.fetch(etag).await.map(|response| (response, self.age))
   }
 }
 
@@ -547,6 +556,8 @@ async fn jwks_parser_handles_missing_kids_malformed_entries_and_policy_filters()
       // Missing kid and empty kid are silently skipped
       { "alg": "RS256", "e": "AQAB", "kty": "RSA", "n": RSA_MODULUS, "use": "sig" },
       { "alg": "RS256", "e": "AQAB", "kid": "", "kty": "RSA", "n": RSA_MODULUS, "use": "sig" },
+      // Non-objects must not be interpreted as positional fields of a key.
+      ["valid-ops", "RSA"],
       // Valid RSA key with explicit verify key_ops
       { "alg": "RS256", "e": "AQAB", "kid": "valid-ops", "kty": "RSA", "n": RSA_MODULUS, "key_ops": ["verify"] },
       // Valid RSA key with omitted optional alg/use/key_ops
@@ -692,6 +703,39 @@ async fn alternating_missing_ids_do_not_replace_each_other_or_extend_their_deadl
   resolver.resolve("a").await.expect("first miss has expired");
   resolver.resolve("new").await.expect("refreshed key");
   assert_eq!(fetcher.call_count(), 3);
+}
+
+#[tokio::test]
+async fn a_delayed_waiter_cannot_renew_an_expired_miss() {
+  let clock = Arc::new(ManualClock::new(Instant::now()));
+  let fetcher = Arc::new(BarrierFetcher::new(
+    0,
+    ["old", "new"]
+      .into_iter()
+      .map(|kid| {
+        Ok(JwksFetch::Modified {
+          encoded: jwks_bytes(&[kid]),
+          max_age: None,
+          etag: None,
+        })
+      })
+      .collect(),
+  ));
+  let resolver = JwksResolver::with_clock(fetcher.clone(), clock.clone());
+  let mut owner = std::pin::pin!(resolver.resolve("new"));
+  let mut waiter = std::pin::pin!(resolver.resolve("new"));
+  let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+  assert!(owner.as_mut().poll(&mut context).is_pending());
+  assert!(waiter.as_mut().poll(&mut context).is_pending());
+  fetcher.release.notify_one();
+  assert_eq!(owner.await.err(), Some(RathError::InvalidIdentity));
+  clock.advance(FAILURE_BACKOFF);
+  let _ = waiter.await;
+  resolver
+    .resolve("new")
+    .await
+    .expect("published key is visible");
+  assert_eq!(fetcher.call_count(), 2);
 }
 
 #[tokio::test]
@@ -853,18 +897,36 @@ async fn a_second_http_request_uses_the_remaining_refresh_time() {
     listener.local_addr().expect("address"),
     Arc::new(ManualClock::new(Instant::now())),
   );
+  let resolver = Arc::new(resolver);
+  let worker = resolver.clone();
   let pending = tokio::spawn(async move {
-    resolver.resolve("k").await.expect("initial key");
-    resolver.resolve("replacement").await
+    worker.resolve("k").await.expect("initial key");
+    worker.resolve("replacement").await
   });
-  for (reply, delay) in [
-    (keys_response("Cache-Control: max-age=60"), 0),
-    (
-      b"HTTP/1.1 304 Not Modified\r\nETag: \"changed\"\r\nConnection: close\r\n\r\n".to_vec(),
-      8,
-    ),
-    (keys_response("Cache-Control: max-age=60"), 8),
-  ] {
+  serve_delayed_documents(
+    &listener,
+    [
+      (keys_response("Cache-Control: max-age=60"), 0),
+      (
+        b"HTTP/1.1 304 Not Modified\r\nETag: \"changed\"\r\nConnection: close\r\n\r\n".to_vec(),
+        8,
+      ),
+      (keys_response("Cache-Control: max-age=60"), 8),
+    ],
+  )
+  .await;
+  assert_eq!(
+    pending.await.expect("task").err(),
+    Some(RathError::ProviderUnavailable)
+  );
+  tokio::select! {
+    result = resolver.resolve("replacement") => assert_eq!(result.err(),Some(RathError::ProviderUnavailable)),
+    _ = listener.accept() => panic!("a full download timeout must back off"),
+  }
+}
+
+async fn serve_delayed_documents(listener: &TcpListener, responses: [(Vec<u8>, u64); 3]) {
+  for (reply, delay) in responses {
     let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
       .await
       .expect("request")
@@ -875,10 +937,62 @@ async fn a_second_http_request_uses_the_remaining_refresh_time() {
     tokio::time::resume();
     let _ = socket.write_all(&reply).await;
   }
-  assert_eq!(
-    pending.await.expect("task").err(),
-    Some(RathError::ProviderUnavailable)
+}
+
+#[tokio::test]
+async fn a_waiters_shorter_deadline_does_not_create_shared_backoff() {
+  let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+  let resolver = http_resolver(
+    listener.local_addr().expect("address"),
+    Arc::new(ManualClock::new(Instant::now())),
   );
+  let server = tokio::spawn(async move {
+    serve_delayed_documents(
+      &listener,
+      [
+        (keys_response("Cache-Control: no-store"), 8),
+        (keys_response("Cache-Control: no-store"), 8),
+        (keys_response("Cache-Control: max-age=60"), 0),
+      ],
+    )
+    .await;
+  });
+  let (first, waiting) = tokio::join!(biased; resolver.resolve("k"),resolver.resolve("k"));
+  first.expect("the first download fits");
+  assert_eq!(waiting.err(), Some(RathError::ProviderUnavailable));
+  resolver
+    .resolve("k")
+    .await
+    .expect("a new caller gets the full deadline");
+  server.await.expect("server");
+}
+
+#[tokio::test]
+async fn a_cancelled_custom_refresh_does_not_restart_expired_waiters() {
+  for (delay, expected) in [
+    (13, None),
+    (14, Some(RathError::ProviderUnavailable)),
+    (15, Some(RathError::ProviderUnavailable)),
+  ] {
+    let clock = Arc::new(ManualClock::new(Instant::now()));
+    let fetcher = Arc::new(BarrierFetcher::new(
+      0,
+      vec![Ok(JwksFetch::Modified {
+        encoded: jwks_bytes(&["k"]),
+        max_age: None,
+        etag: None,
+      })],
+    ));
+    let resolver = JwksResolver::with_clock(fetcher, clock.clone());
+    let mut owner = Box::pin(resolver.resolve("k"));
+    let mut waiter = std::pin::pin!(resolver.resolve("k"));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(owner.as_mut().poll(&mut context).is_pending());
+    assert!(waiter.as_mut().poll(&mut context).is_pending());
+    clock.advance(Duration::from_secs(delay));
+    drop(owner);
+    assert_eq!(waiter.await.err(), expected);
+  }
 }
 
 #[tokio::test]
@@ -900,26 +1014,40 @@ async fn paused_refresh_owner_does_not_block_waiters_indefinitely() {
 
 #[tokio::test]
 async fn response_age_consumes_the_last_known_good_window() {
-  let (addr, _, server) = spawn_raw_jwks_server(vec![
-    keys_response("Cache-Control: max-age=60\r\nAge: 86459"),
-    b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
-  ])
-  .await;
   let clock = Arc::new(ManualClock::new(Instant::now()));
-  let resolver = http_resolver(addr, clock.clone());
-  resolver.resolve("k").await.expect("first key");
+  let mut fetcher = BarrierFetcher::new(
+    0,
+    vec![
+      Ok(JwksFetch::Modified {
+        encoded: jwks_bytes(&["k"]),
+        max_age: Some(Duration::from_secs(60)),
+        etag: None,
+      }),
+      Err(JwksFetchError::Unavailable),
+    ],
+  );
+  fetcher.age = Duration::from_secs(86_459);
+  let fetcher = Arc::new(fetcher);
+  let resolver = JwksResolver::with_clock(fetcher.clone(), clock.clone());
+  let mut owner = std::pin::pin!(resolver.resolve("k"));
+  let mut waiter = std::pin::pin!(resolver.resolve("k"));
+  let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+  assert!(owner.as_mut().poll(&mut context).is_pending());
+  assert!(waiter.as_mut().poll(&mut context).is_pending());
+  fetcher.release.notify_one();
+  owner.await.expect("first key");
+  clock.advance(Duration::from_secs(1));
+  waiter.await.expect("shared response at the exact deadline");
+  assert_eq!(fetcher.call_count(), 1);
   resolver
     .resolve("k")
     .await
-    .expect("one second of fallback remains");
-  clock.advance(Duration::from_secs(1));
-  resolver.resolve("k").await.expect("exact deadline");
+    .expect("fallback at the exact deadline");
   clock.advance(Duration::from_secs(1));
   assert_eq!(
     resolver.resolve("k").await.err(),
     Some(RathError::ProviderUnavailable)
   );
-  server.await.expect("server");
 }
 
 #[tokio::test]
@@ -978,11 +1106,11 @@ async fn delayed_waiter_checks_deadlines_before_reusing_a_refresh() {
       2,
       Some(RathError::ProviderUnavailable),
     ),
-    ("max-age=60\r\nAge: 86459", 1, 1, None),
+    ("max-age=60\r\nAge: 86440", 1, 1, None),
     (
-      "max-age=60\r\nAge: 86459",
-      2,
-      2,
+      "max-age=60\r\nAge: 86440",
+      21,
+      1,
       Some(RathError::ProviderUnavailable),
     ),
     ("no-store", 14, 1, Some(RathError::ProviderUnavailable)),
@@ -1054,7 +1182,7 @@ async fn revalidation_preserves_cache_restrictions_until_replaced() {
   let (addr, _, server) = spawn_raw_jwks_server(vec![
     keys_response("Cache-Control: no-cache"),
     b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n".to_vec(),
-    b"HTTP/1.1 304 Not Modified\r\nCache-Control: must-revalidate, max-age=10\r\nConnection: close\r\n\r\n".to_vec(),
+    b"HTTP/1.1 304 Not Modified\r\nCache-Control: must-revalidate, max-age=30\r\nConnection: close\r\n\r\n".to_vec(),
     b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
   ]).await;
   let clock = Arc::new(ManualClock::new(Instant::now()));
@@ -1062,9 +1190,9 @@ async fn revalidation_preserves_cache_restrictions_until_replaced() {
   for _ in 0..3 {
     resolver.resolve("k").await.expect("validated");
   }
-  clock.advance(Duration::from_secs(9));
+  clock.advance(Duration::from_secs(10));
   resolver.resolve("k").await.expect("still fresh");
-  clock.advance(Duration::from_secs(1));
+  clock.advance(Duration::from_secs(20));
   assert_eq!(
     resolver.resolve("k").await.err(),
     Some(RathError::ProviderUnavailable)
@@ -1089,9 +1217,9 @@ async fn revalidation_uses_the_original_lifetime_and_the_new_response_age() {
   clock.advance(Duration::from_secs(1));
   resolver.resolve("k").await.expect("revalidation");
   assert_eq!(requests.lock().expect("requests").len(), 2);
-  clock.advance(Duration::from_secs(109));
+  clock.advance(Duration::from_secs(90));
   resolver.resolve("k").await.expect("still fresh");
-  clock.advance(Duration::from_secs(1));
+  clock.advance(Duration::from_secs(20));
   assert_eq!(
     resolver.resolve("k").await.err(),
     Some(RathError::InvalidProviderResponse)

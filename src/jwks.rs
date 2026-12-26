@@ -183,8 +183,8 @@ impl HttpJwksFetcher {
         Err(_) => None,
       })
       .unwrap_or_default();
-    // Age is expressed in whole seconds. Time in transit also consumes freshness.
-    let response_age = || Duration::from_secs(age.saturating_add(started.elapsed().as_secs()));
+    // Count the download time even when less than a second of freshness remains.
+    let response_age = || Duration::from_secs(age).saturating_add(started.elapsed());
     let etag = response
       .headers()
       .get(header::ETAG)
@@ -352,11 +352,17 @@ impl JwksResolver {
     // not wait for an unrelated key ID to be fetched.
     let timeout = self.fetcher.refresh_timeout();
     let deadline = timeout.and_then(|limit| time::Instant::now().checked_add(limit));
-    let _refresh = match deadline {
-      Some(end) => time::timeout_at(end, self.refresh.lock())
-        .await
-        .map_err(|_| RathError::ProviderUnavailable)?,
-      None => self.refresh.lock().await,
+    let (_refresh, waited) = match (self.refresh.try_lock(), deadline) {
+      (Ok(guard), _) => (guard, false),
+      (Err(_), Some(end)) => match time::timeout_at(end, self.refresh.lock()).await {
+        Ok(guard) => (guard, true),
+        Err(_) => {
+          return self
+            .wait_timeout(key_id, expected_algorithm, clock_now())
+            .await;
+        }
+      },
+      (Err(_), None) => (self.refresh.lock().await, true),
     };
     let mut cache = self.cache.lock().await;
     let checked_at = clock_now();
@@ -365,19 +371,17 @@ impl JwksResolver {
       return result;
     }
 
-    // A waiter may resume after the response it was waiting on has expired.
+    // Waiters may resume after the response or the failure backoff has expired.
     let can_share = cache.generation != generation
       && (cache.is_fresh(checked_at) || cache.stale_until.is_some_and(|until| checked_at <= until));
-    if can_share
-      || cache
-        .refresh_retry_after
-        .is_some_and(|retry_after| checked_at < retry_after)
-    {
+    if can_share || (cache.refresh_error.is_some() && cache.active_backoff(checked_at).is_some()) {
       return cache.result_after_shared_refresh(key_id, expected_algorithm, checked_at);
     }
 
     // Revalidation-only responses can otherwise queue one full request per waiter.
-    if timeout.is_some_and(|limit| checked_at.saturating_duration_since(started_at) >= limit) {
+    if checked_at.saturating_duration_since(started_at)
+      >= timeout.unwrap_or(PROVIDER_REQUEST_TIMEOUT)
+    {
       return Err(RathError::ProviderUnavailable);
     }
 
@@ -387,13 +391,34 @@ impl JwksResolver {
 
     let refresh = self.refresh_document(etag, ttl);
     let fetch = match deadline {
-      Some(end) => time::timeout_at(end, refresh)
-        .await
-        .unwrap_or(Err(JwksFetchError::Unavailable)),
+      Some(end) => match time::timeout_at(end, refresh).await {
+        Ok(response) => response,
+        // A shortened deadline is local to this waiter, not a provider failure.
+        Err(_) if waited => {
+          return self
+            .wait_timeout(key_id, expected_algorithm, clock_now())
+            .await;
+        }
+        Err(_) => Err(JwksFetchError::Unavailable),
+      },
       None => refresh.await,
     };
     let mut cache = self.cache.lock().await;
     cache.apply_fetch(key_id, expected_algorithm, fetch, clock_now())
+  }
+
+  async fn wait_timeout(
+    &self,
+    key_id: &str,
+    expected_algorithm: Option<Algorithm>,
+    now: Instant,
+  ) -> Result<Arc<DecodingKey>, RathError> {
+    self
+      .cache
+      .lock()
+      .await
+      .last_known_good(key_id, expected_algorithm, now)
+      .ok_or(RathError::ProviderUnavailable)
   }
 
   async fn refresh_document(
@@ -461,7 +486,7 @@ struct JwksCache {
   fresh_until: Option<Instant>,
   stale_until: Option<Instant>,
   refresh_error: Option<RathError>,
-  refresh_retry_after: Option<Instant>,
+  backoff_until: Option<Instant>,
   generation: u64,
   ttl: Duration,
   policy: JwksCachePolicy,
@@ -492,16 +517,22 @@ impl JwksCache {
     })
   }
 
+  // Waiters share the original refresh deadline even when they resume much later.
+  fn active_backoff(&self, now: Instant) -> Option<Instant> {
+    self.backoff_until.filter(|&deadline| now < deadline)
+  }
+
   fn remember_miss(&mut self, key_id: &str, now: Instant) {
     if key_id.len() > MAX_CACHED_MISS_BYTES {
       return;
     }
+    let Some(retry_at) = self.active_backoff(now) else {
+      return;
+    };
     if self.misses.len() == MAX_CACHED_MISSES {
       self.misses.pop_front();
     }
-    self
-      .misses
-      .push_back((key_id.into(), now + JWKS_REFRESH_BACKOFF));
+    self.misses.push_back((key_id.into(), retry_at));
   }
 
   fn lookup_key(
@@ -572,6 +603,7 @@ impl JwksCache {
     now: Instant,
   ) -> Result<Arc<DecodingKey>, RathError> {
     self.generation = self.generation.wrapping_add(1);
+    self.backoff_until = Some(now + JWKS_REFRESH_BACKOFF);
     let response = match fetch {
       Ok(response) => response,
       Err(error) => {
@@ -579,7 +611,6 @@ impl JwksCache {
           JwksFetchError::Unavailable => RathError::ProviderUnavailable,
           JwksFetchError::InvalidResponse => RathError::InvalidProviderResponse,
         });
-        self.refresh_retry_after = Some(now + JWKS_REFRESH_BACKOFF);
         return self.result_after_shared_refresh(key_id, expected_algorithm, now);
       }
     };
@@ -617,7 +648,6 @@ impl JwksCache {
     self.fresh_until = Some(fresh_until);
     self.stale_until = (self.policy == JwksCachePolicy::Standard).then(|| fresh_until + fallback);
     self.refresh_error = None;
-    self.refresh_retry_after = None;
   }
 }
 
@@ -742,6 +772,10 @@ fn parse_jwks(encoded_jwks: &[u8]) -> Result<ParsedJwks, RathError> {
   let mut rejected_keys = HashMap::new();
 
   for raw_jwk in jwks.keys {
+    // Serde also accepts positional arrays for structs, but only objects are JWKs.
+    if !raw_jwk.get().starts_with('{') {
+      continue;
+    }
     let mut parsed = serde_json::from_str::<RawJwk<'_>>(raw_jwk.get()).ok();
     let key_id = if let Some(jwk) = &mut parsed {
       std::mem::take(&mut jwk.kid)
