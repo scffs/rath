@@ -62,7 +62,8 @@ impl TelegramConfig {
     }
   }
 
-  /// Sets the OIDC scopes requested during authorization.
+  /// Include `openid` for Telegram authorization. When allowing only `EdDSA`,
+  /// request `openid` alone.
   #[must_use]
   pub fn with_scopes<I, S>(mut self, scopes: I) -> Self
   where
@@ -454,6 +455,7 @@ impl GithubConfig {
   }
 
   /// Enables or disables fetching `GET /user/emails` to resolve a user's primary verified email.
+  /// OAuth Apps must request `user:email` or `user`. For GitHub Apps, use [`Self::without_scopes`].
   #[must_use]
   pub const fn with_fetch_primary_email(mut self, enabled: bool) -> Self {
     self.fetch_primary_email = enabled;

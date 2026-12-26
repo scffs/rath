@@ -515,7 +515,7 @@ mod yandex_contracts {
       Some("https://avatars.yandex.net/get-yapic/31804/BYkogAC6AoB17bN1HKRFAyKiM4-1/islands-200")
     );
     assert_eq!(result.identity.email.as_deref(), Some("ivan@yandex.ru"));
-    assert_eq!(result.identity.email_verified, Some(true));
+    assert_eq!(result.identity.email_verified, None);
     assert_eq!(result.identity.phone.as_deref(), Some("+79037659418"));
     assert_eq!(result.identity.phone_verified, None);
     assert_eq!(result.identity.verified, None);
@@ -651,6 +651,12 @@ mod yandex_contracts {
   #[tokio::test]
   async fn yandex_profile_fallbacks_and_strict_avatar_validation() {
     let cases = [
+      (
+        r#"{"id":"1000034426","is_avatar_empty":false,"default_avatar_id":"131652443"}"#,
+        "Yandex",
+        Some("https://avatars.yandex.net/get-yapic/131652443/islands-200"),
+      ),
+      (r#"{"id":"10","default_avatar_id":""}"#, "Yandex", None),
       (
         r#"{"id":"1","real_name":"Real Name","first_name":"A","last_name":"B","is_avatar_empty":true,"default_avatar_id":"31804/valid-1"}"#,
         "Real Name",
@@ -862,13 +868,12 @@ mod yandex_contracts {
   async fn yandex_revoke_token_handles_success_and_error_payloads() {
     let server = MockServer::spawn(vec![
       MockResponse::json(r#"{"status":"ok"}"#),
-      MockResponse::Plain {
-        status: "200 OK",
-        headers: vec![],
-        body: String::new(),
-      },
+      MockResponse::json(r#"{"status":"ok"}"#),
       MockResponse::json(r#"{"status":"error","error":"invalid_token"}"#),
-      MockResponse::json(r#"{"status":"error"}"#),
+      MockResponse::json(r#"{"status":"ok","error":"invalid_token","error_description":42}"#),
+      MockResponse::json(r#"{"status":"failed"}"#),
+      MockResponse::json("{}"),
+      MockResponse::json(""),
       MockResponse::json("not-json"),
     ])
     .await;
@@ -888,38 +893,26 @@ mod yandex_contracts {
       .expect("public Yandex build");
 
     let access_tok = SecretString::from("acc-to-revoke".to_owned());
-    form_auth
-      .revoke_token(RevokeTokenRequest::new(ProviderKind::Yandex, &access_tok))
-      .await
-      .expect("form revoke ok");
-    basic_auth
-      .revoke_token(RevokeTokenRequest::new(ProviderKind::Yandex, &access_tok))
-      .await
-      .expect("basic revoke empty 200 ok");
+    let req = RevokeTokenRequest::new(ProviderKind::Yandex, &access_tok);
     assert_eq!(
-      pub_auth
-        .revoke_token(RevokeTokenRequest::new(ProviderKind::Yandex, &access_tok))
-        .await
-        .err(),
-      Some(RathError::ProviderRejected {
+      pub_auth.revoke_token(req).await,
+      Err(RathError::UnsupportedOperation)
+    );
+    form_auth.revoke_token(req).await.expect("form revoke");
+    basic_auth.revoke_token(req).await.expect("basic revoke");
+    assert_eq!(
+      form_auth.revoke_token(req).await,
+      Err(RathError::ProviderRejected {
         code: Some(OAuthErrorCode::InvalidToken),
         status: Some(200),
       })
     );
-    assert_eq!(
-      form_auth
-        .revoke_token(RevokeTokenRequest::new(ProviderKind::Yandex, &access_tok))
-        .await
-        .err(),
-      Some(RathError::InvalidProviderResponse)
-    );
-    assert_eq!(
-      form_auth
-        .revoke_token(RevokeTokenRequest::new(ProviderKind::Yandex, &access_tok))
-        .await
-        .err(),
-      Some(RathError::InvalidProviderResponse)
-    );
+    for _ in 0..5 {
+      assert_eq!(
+        form_auth.revoke_token(req).await,
+        Err(RathError::InvalidProviderResponse)
+      );
+    }
     let blank = SecretString::from(" ".to_owned());
     assert_eq!(
       form_auth
@@ -939,7 +932,14 @@ mod yandex_contracts {
       Some("acc-to-revoke")
     );
     assert!(captured[1].header("authorization").is_some());
-    assert!(!captured[2].form_params().contains_key("client_secret"));
+    assert!(!captured[1].form_params().contains_key("client_secret"));
+    assert_eq!(
+      captured[0]
+        .form_params()
+        .get("client_secret")
+        .map(String::as_str),
+      Some("ya-secret")
+    );
   }
 
   #[tokio::test]
@@ -950,7 +950,10 @@ mod yandex_contracts {
       MockResponse::json(r#"{"error":"invalid_scope"}"#),
       MockResponse::status_json("400 Bad Request", r#"{"error":"invalid_grant"}"#),
       MockResponse::json(r#"{"error":"access_denied","error_description":"Nope"}"#),
-      MockResponse::status_json("503 Service Unavailable", r#"{"error":"server_error"}"#),
+      MockResponse::status_json("503 Service Unavailable", "x".repeat(70_000)),
+      MockResponse::status_json("429 Too Many Requests", "x".repeat(70_000)),
+      MockResponse::json(r#"{"access_token":"redeemed"}"#),
+      MockResponse::status_json("503 Service Unavailable", "profile offline"),
       MockResponse::json(r#"{"access_token":"bad\u0007token"}"#),
       MockResponse::json(r#"{"access_token":"tok","token_type":"Basic"}"#),
       MockResponse::json(r#"{"access_token":"tok","refresh_token":"bad\u0007ref"}"#),
@@ -1007,6 +1010,8 @@ mod yandex_contracts {
         description: Some("Nope".to_owned()),
       },
       RathError::ProviderUnavailable,
+      RathError::ProviderUnavailable,
+      RathError::AuthorizationRestartRequired,
       RathError::InvalidProviderResponse,
       RathError::InvalidProviderResponse,
       RathError::InvalidProviderResponse,
@@ -1222,6 +1227,38 @@ mod github_contracts {
   }
 
   #[test]
+  fn github_email_lookup_requires_permission_on_oauth_app_redirects() {
+    let config = GithubConfig::new("gh-id", "gh-secret").with_fetch_primary_email(true);
+    let oauth = Rath::builder()
+      .github(config.clone())
+      .build()
+      .expect("OAuth app");
+    let start = AuthorizationStart::github();
+    for scopes in [None, Some(&[][..]), Some(&["read:user"][..])] {
+      assert_eq!(
+        oauth
+          .start_authorization_with(&start, REDIRECT_URI, scopes, &[])
+          .err(),
+        Some(RathError::InvalidFlow)
+      );
+    }
+    for scopes in [&["user"][..], &["read:user", "user:email"][..]] {
+      let flow = oauth
+        .start_authorization_with(&start, REDIRECT_URI, Some(scopes), &[])
+        .expect("email access");
+      assert_eq!(query_map(&flow.url)["scope"], scopes.join(" "));
+    }
+    let app = Rath::builder()
+      .github(config.without_scopes())
+      .build()
+      .expect("GitHub app");
+    let flow = app
+      .start_authorization(&start, REDIRECT_URI)
+      .expect("app permissions");
+    assert!(!query_map(&flow.url).contains_key("scope"));
+  }
+
+  #[test]
   fn github_authorization_url_scope_overrides_and_options() {
     let default_auth = Rath::builder()
       .github(GithubConfig::new("gh-id", "gh-secret"))
@@ -1346,6 +1383,15 @@ mod github_contracts {
       Some("authorization_code")
     );
     assert_eq!(form.get("code").map(String::as_str), Some("gh-code-1"));
+    assert_eq!(form.get("client_id").map(String::as_str), Some("gh-client"));
+    assert_eq!(
+      form.get("client_secret").map(String::as_str),
+      Some("gh-secret")
+    );
+    assert_eq!(
+      form.get("redirect_uri").map(String::as_str),
+      Some(REDIRECT_URI)
+    );
     assert_eq!(
       form.get("code_verifier").map(String::as_str),
       Some(pkce.verifier().as_str())
@@ -1463,6 +1509,9 @@ mod github_contracts {
       MockResponse::json(r#"{"access_token": "tok-3"}"#),
       MockResponse::json(r#"{"id": 103, "login": "bad-emails"}"#),
       MockResponse::json("not-json"),
+      MockResponse::json(r#"{"access_token": "tok-4"}"#),
+      MockResponse::json(r#"{"id": 104, "login": "email-outage"}"#),
+      MockResponse::status_json("503 Service Unavailable", "{}"),
     ])
     .await;
 
@@ -1512,18 +1561,23 @@ mod github_contracts {
     assert_eq!(unverified.identity.email, None);
     assert_eq!(unverified.identity.email_verified, None);
 
-    assert_eq!(
-      auth
-        .exchange(ExchangeRequest::new(
-          &cb,
-          REDIRECT_URI,
-          &state,
-          pkce.verifier(),
-        ))
-        .await
-        .err(),
-      Some(RathError::InvalidProviderResponse)
-    );
+    for expected in [
+      RathError::InvalidProviderResponse,
+      RathError::AuthorizationRestartRequired,
+    ] {
+      assert_eq!(
+        auth
+          .exchange(ExchangeRequest::new(
+            &cb,
+            REDIRECT_URI,
+            &state,
+            pkce.verifier()
+          ))
+          .await
+          .err(),
+        Some(expected)
+      );
+    }
 
     let captured = server.finish().await;
     assert_eq!(captured[2].method, "GET");
@@ -1547,10 +1601,18 @@ mod github_contracts {
       MockResponse::status_json("403 Forbidden", r#"{"message":"API rate limit exceeded"}"#)
         .with_header("x-ratelimit-remaining", "0"),
       MockResponse::json(r#"{"access_token": "tok"}"#),
-      MockResponse::status_json("403 Forbidden", r#"{"message":"secondary rate limit"}"#)
-        .with_header("retry-after", "60"),
+      MockResponse::status_json("403 Forbidden", "{}").with_header("retry-after", "60"),
+      MockResponse::json(r#"{"access_token": "tok"}"#),
+      MockResponse::status_json(
+        "403 Forbidden",
+        r#"{"message":"You have exceeded a secondary rate limit."}"#,
+      )
+      .with_header("x-ratelimit-remaining", "12"),
       MockResponse::json(r#"{"access_token": "tok"}"#),
       MockResponse::status_json("403 Forbidden", r#"{"message":"Resource not accessible"}"#),
+      MockResponse::json(r#"{"access_token": "tok"}"#),
+      MockResponse::status_json("401 Unauthorized", r#"{"message":"Bad credentials"}"#)
+        .with_header("x-ratelimit-remaining", "0"),
       MockResponse::json(r#"{"error": "application_suspended"}"#),
       MockResponse::json(r#"{"error": "incorrect_client_credentials"}"#),
       MockResponse::json(r#"{"error": "bad_verification_code"}"#),
@@ -1587,11 +1649,16 @@ mod github_contracts {
       code: "c".to_owned(),
     };
     let expected = [
-      RathError::ProviderUnavailable,
-      RathError::ProviderUnavailable,
+      RathError::AuthorizationRestartRequired,
+      RathError::AuthorizationRestartRequired,
+      RathError::AuthorizationRestartRequired,
       RathError::ProviderRejected {
         code: None,
         status: Some(403),
+      },
+      RathError::ProviderRejected {
+        code: None,
+        status: Some(401),
       },
       RathError::InvalidConfig(ConfigError::ClientRejected),
       RathError::InvalidConfig(ConfigError::ClientRejected),

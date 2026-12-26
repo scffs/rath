@@ -7,7 +7,7 @@ use rath::{
   ConfigError, CsrfState, ExchangeRequest, GithubPrompt, Nonce, OAuthErrorCode, PkceChallenge,
   PkcePair, PkceVerifier, ProviderKind, Rath, RathError, RefreshTokenRequest, RevokeTokenRequest,
   TelegramSigningAlg, TokenSet, UnknownProvider, UnknownVkIdService, VerifiedIdentity, VkIdPrompt,
-  VkIdScheme, VkIdService, YandexDomain, parse_callback,
+  VkIdScheme, VkIdService, YandexDomain, parse_callback, parse_callback_with_state,
 };
 use secrecy::{ExposeSecret, SecretString};
 use url::Url;
@@ -81,6 +81,7 @@ fn generated_protocol_tokens_are_distinct_url_safe_and_redacted() {
   let short_nonce = Nonce::new("short-n").expect("short nonce");
   assert_eq!(nonce_a.as_str().len(), 43);
   assert_ne!(nonce_a, nonce_b);
+  assert_eq!(Nonce::new(nonce_a.as_str()).expect("stored nonce"), nonce_a);
   assert_ne!(nonce_a, short_nonce);
   assert!(!format!("{nonce_a:?}").contains(nonce_a.as_str()));
   assert_eq!(
@@ -237,9 +238,89 @@ fn parse_callback_handles_all_providers_and_denials() {
 }
 
 #[test]
+fn callback_checks_state_before_returning_codes_or_errors() {
+  let state = CsrfState::new("saved").expect("state");
+  let kind = ProviderKind::Github;
+  for field in [
+    ("code", "one"),
+    ("error", ""),
+    ("error", "access_denied"),
+    ("error", "invalid_scope"),
+  ] {
+    assert_eq!(
+      parse_callback_with_state(kind, [field], &state),
+      Err(RathError::InvalidFlow)
+    );
+    assert_eq!(
+      parse_callback_with_state(kind, [field, ("state", "other")], &state),
+      Err(RathError::InvalidFlow)
+    );
+  }
+  assert_eq!(
+    parse_callback_with_state(kind, [("code", "one"), ("state", "saved")], &state),
+    Ok(CallbackCode::Github { code: "one".into() })
+  );
+  assert_eq!(
+    parse_callback_with_state(
+      kind,
+      [("state", "saved"), ("error", "access_denied")],
+      &state
+    ),
+    Err(RathError::UserDenied { description: None })
+  );
+  assert_eq!(
+    parse_callback_with_state(
+      kind,
+      [("state", "saved"), ("error", "invalid_scope")],
+      &state
+    ),
+    Err(RathError::ProviderRejected {
+      code: Some(OAuthErrorCode::InvalidScope),
+      status: None
+    })
+  );
+}
+
+#[test]
+fn callback_rejects_ambiguous_responses() {
+  let valid = [("state", "first"), ("code", "one")];
+  for extra in [
+    ("state", "second"),
+    ("state", ""),
+    ("code", "one"),
+    ("error", "access_denied"),
+  ] {
+    assert_eq!(
+      parse_callback(ProviderKind::Github, valid.into_iter().chain([extra])),
+      Err(RathError::InvalidFlow),
+      "{extra:?}"
+    );
+  }
+  assert_eq!(
+    parse_callback(ProviderKind::Github, [("error", " ")]),
+    Err(RathError::InvalidFlow)
+  );
+  assert_eq!(
+    parse_callback(
+      ProviderKind::Github,
+      [("code", ""), ("error", "access_denied")]
+    ),
+    Err(RathError::InvalidFlow)
+  );
+  let duplicate_device = valid
+    .into_iter()
+    .chain([("device_id", "a"), ("device_id", "b")]);
+  assert_eq!(
+    parse_callback(ProviderKind::VkId, duplicate_device.clone()),
+    Err(RathError::InvalidFlow)
+  );
+  assert!(parse_callback(ProviderKind::Github, duplicate_device).is_ok());
+}
+
+#[test]
 fn authorization_flow_token_set_and_identity_redact_secrets() {
   let flow = AuthorizationFlow {
-    url: Url::parse("https://oauth.example/authorize?state=public").expect("url"),
+    url: Url::parse("https://oauth.example/authorize?state=super-secret-state-token&nonce=super-secret-nonce-token").expect("url"),
     state: CsrfState::new("super-secret-state-token").expect("state"),
     pkce_verifier: PkceVerifier::generate(),
     nonce: Some(Nonce::new("super-secret-nonce-token").expect("nonce")),
@@ -379,6 +460,7 @@ fn requests_errors_and_empty_builder_enforce_contracts() {
   }
 
   assert!(RathError::ProviderUnavailable.is_retryable());
+  assert!(!RathError::AuthorizationRestartRequired.is_retryable());
   assert!(!RathError::ProviderNotFound.is_retryable());
   assert!(!RathError::UnsupportedOperation.is_retryable());
   assert!(!RathError::InvalidFlow.is_retryable());

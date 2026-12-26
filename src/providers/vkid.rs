@@ -11,7 +11,7 @@ use crate::{
   error::RathError,
   http::{
     AuthUrlParams, build_authorization_url, decode_oauth_200_error, exchange_token,
-    fetch_user_info_bytes, is_valid_access_token, parse_endpoint, split_scopes, trim_non_empty,
+    fetch_user_info, is_valid_access_token, parse_endpoint, split_scopes, trim_non_empty,
     validate_client_id, validate_secret,
   },
   types::{
@@ -111,18 +111,6 @@ impl VkIdProvider {
       stack_len += 1;
     }
 
-    let combined_extras;
-    let extra_params = if request.extra_params.is_empty() {
-      &stack_extras[..stack_len]
-    } else {
-      combined_extras = stack_extras[..stack_len]
-        .iter()
-        .chain(request.extra_params.iter())
-        .copied()
-        .collect::<Vec<_>>();
-      combined_extras.as_slice()
-    };
-
     build_authorization_url(&AuthUrlParams {
       base: &self.authorization_url,
       client_id: &self.client_id,
@@ -131,7 +119,8 @@ impl VkIdProvider {
       state: request.state,
       pkce_challenge: Some(request.pkce_challenge),
       nonce: None,
-      extra_params,
+      provider_params: &stack_extras[..stack_len],
+      extra_params: request.extra_params,
     })
   }
 
@@ -184,7 +173,7 @@ impl VkIdProvider {
     .await?;
 
     let token = decode_token_response(&body, request.state.as_str())?;
-    let profile_body = fetch_user_info_bytes(
+    let identity = fetch_user_info(
       ProviderKind::VkId,
       self
         .client
@@ -194,10 +183,9 @@ impl VkIdProvider {
           ("client_id", self.client_id.as_ref()),
           ("access_token", token.access_token.as_ref()),
         ]),
+      |body| parse_user_info(token.user_id, token.user_id.to_string(), body),
     )
     .await?;
-
-    let identity = parse_user_info(token.user_id, token.user_id.to_string(), &profile_body)?;
     let tokens = TokenSet {
       access_token: cow_to_secret(token.access_token),
       token_type: token
@@ -495,14 +483,14 @@ fn parse_action_response(encoded: &[u8]) -> Result<(), RathError> {
     );
   }
 
-  if action.response == Some(0) {
-    return Err(RathError::ProviderRejected {
+  match action.response {
+    Some(1) => Ok(()),
+    Some(0) => Err(RathError::ProviderRejected {
       code: None,
       status: Some(200),
-    });
+    }),
+    _ => Err(RathError::InvalidProviderResponse),
   }
-
-  Ok(())
 }
 
 #[derive(Deserialize)]
@@ -596,7 +584,7 @@ fn parse_user_info(
   Ok(VerifiedIdentity {
     provider: ProviderKind::VkId,
     subject,
-    provider_numeric_id: None,
+    provider_numeric_id: Some(expected_user_id),
     display_name,
     username: None,
     avatar_url: trim_non_empty(user.avatar.as_deref()),

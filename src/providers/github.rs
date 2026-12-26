@@ -14,7 +14,7 @@ use crate::{
   error::RathError,
   http::{
     AuthUrlParams, build_authorization_url, decode_oauth_200_error, exchange_token,
-    fetch_user_info_bytes, is_valid_access_token, parse_endpoint, split_scopes, trim_non_empty,
+    fetch_user_info, is_valid_access_token, parse_endpoint, split_scopes, trim_non_empty,
     validate_client_id, validate_secret, validate_user_agent,
   },
   types::{
@@ -99,6 +99,18 @@ impl GithubProvider {
       None => self.default_scope.as_deref(),
     };
 
+    // GitHub Apps use installation permissions and omit OAuth scopes.
+    if self.fetch_primary_email
+      && self.default_scope.is_some()
+      && scope.is_none_or(|value| {
+        !value
+          .split_ascii_whitespace()
+          .any(|s| matches!(s, "user:email" | "user"))
+      })
+    {
+      return Err(RathError::InvalidFlow);
+    }
+
     let mut fixed = [("", ""); 3];
     let mut fixed_len = 0;
     if let Some(allow) = allow_signup {
@@ -114,19 +126,6 @@ impl GithubProvider {
       fixed_len += 1;
     }
 
-    let combined;
-    let extra_params: &[(&str, &str)] = if request.extra_params.is_empty() {
-      &fixed[..fixed_len]
-    } else if fixed_len == 0 {
-      request.extra_params
-    } else {
-      let mut all = Vec::with_capacity(fixed_len + request.extra_params.len());
-      all.extend_from_slice(&fixed[..fixed_len]);
-      all.extend_from_slice(request.extra_params);
-      combined = all;
-      combined.as_slice()
-    };
-
     build_authorization_url(&AuthUrlParams {
       base: &self.authorization_url,
       client_id: &self.client_id,
@@ -135,7 +134,8 @@ impl GithubProvider {
       state: request.state,
       pkce_challenge: self.pkce_enabled.then_some(request.pkce_challenge),
       nonce: None,
-      extra_params,
+      provider_params: &fixed[..fixed_len],
+      extra_params: request.extra_params,
     })
   }
 
@@ -182,20 +182,20 @@ impl GithubProvider {
     let bearer_header = build_bearer_header(&token.access_token)?;
     let emails_auth = self.fetch_primary_email.then(|| bearer_header.clone());
 
-    let profile_body = fetch_user_info_bytes(
+    let mut identity = fetch_user_info(
       ProviderKind::Github,
       self.get_api(&self.user_info_url, bearer_header),
+      parse_profile,
     )
     .await?;
-
-    let mut identity = parse_profile(&profile_body)?;
     if let Some(emails_auth) = emails_auth {
-      let emails_body = fetch_user_info_bytes(
+      let primary_email = fetch_user_info(
         ProviderKind::Github,
         self.get_api(&self.user_emails_url, emails_auth),
+        parse_primary_verified_email,
       )
       .await?;
-      if let Some(primary) = parse_primary_verified_email(&emails_body)? {
+      if let Some(primary) = primary_email {
         identity.email = Some(primary);
         identity.email_verified = Some(true);
       } else {

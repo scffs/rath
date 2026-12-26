@@ -11,7 +11,7 @@ use crate::{
   error::RathError,
   http::{
     AuthUrlParams, build_authorization_url, build_basic_auth_header, decode_oauth_200_error,
-    exchange_token, fetch_user_info_bytes, is_valid_access_token, parse_endpoint, split_scopes,
+    exchange_token, fetch_user_info, is_valid_access_token, parse_endpoint, split_scopes,
     trim_non_empty, validate_client_id, validate_secret,
   },
   types::{
@@ -146,19 +146,6 @@ impl YandexProvider {
       fixed_len += 1;
     }
 
-    let combined;
-    let extra_params: &[(&str, &str)] = if request.extra_params.is_empty() {
-      &fixed[..fixed_len]
-    } else if fixed_len == 0 {
-      request.extra_params
-    } else {
-      let mut all = Vec::with_capacity(fixed_len + request.extra_params.len());
-      all.extend_from_slice(&fixed[..fixed_len]);
-      all.extend_from_slice(request.extra_params);
-      combined = all;
-      combined.as_slice()
-    };
-
     build_authorization_url(&AuthUrlParams {
       base: &self.authorization_url,
       client_id: &self.client_id,
@@ -167,7 +154,8 @@ impl YandexProvider {
       state: request.state,
       pkce_challenge: Some(request.pkce_challenge),
       nonce: None,
-      extra_params,
+      provider_params: &fixed[..fixed_len],
+      extra_params: request.extra_params,
     })
   }
 
@@ -209,17 +197,16 @@ impl YandexProvider {
     let token = decode_token_response(&body)?;
     let oauth_header = build_oauth_header(&token.access_token)?;
 
-    let profile_body = fetch_user_info_bytes(
+    let identity = fetch_user_info(
       ProviderKind::Yandex,
       self
         .client
         .get(self.user_info_url.clone())
         .header(reqwest::header::AUTHORIZATION, oauth_header)
         .header(reqwest::header::ACCEPT, JSON_ACCEPT),
+      parse_profile,
     )
     .await?;
-
-    let identity = parse_profile(&profile_body)?;
     let tokens = into_token_set(token);
 
     Ok(ExchangeResult { identity, tokens })
@@ -264,27 +251,29 @@ impl YandexProvider {
   }
 
   pub(crate) async fn revoke_token(&self, access_token: &SecretString) -> Result<(), RathError> {
+    let secret = self
+      .client_secret
+      .as_ref()
+      .ok_or(RathError::UnsupportedOperation)?;
     let raw_token = access_token.expose_secret();
-    if raw_token.trim().is_empty() {
+    if !is_valid_access_token(raw_token) {
       return Err(RathError::InvalidFlow);
     }
 
-    let mut form = [("", ""); 3];
-    let mut len = 0;
-    form[len] = ("access_token", raw_token);
-    len += 1;
-    if self.basic_auth.is_none() {
-      form[len] = ("client_id", self.client_id.as_ref());
-      len += 1;
-      if let Some(ref secret) = self.client_secret {
-        form[len] = ("client_secret", secret.expose_secret());
-        len += 1;
-      }
-    }
+    let form = [
+      ("access_token", raw_token),
+      ("client_id", self.client_id.as_ref()),
+      ("client_secret", secret.expose_secret()),
+    ];
+    let fields = if self.basic_auth.is_some() {
+      &form[..1]
+    } else {
+      &form[..]
+    };
 
     let body = exchange_token(
       ProviderKind::Yandex,
-      self.post_authenticated(&self.revoke_url, &form[..len]),
+      self.post_authenticated(&self.revoke_url, fields),
     )
     .await?;
 
@@ -363,25 +352,18 @@ struct YandexRevokeResponse<'a> {
 }
 
 fn validate_revoke_response(encoded: &[u8]) -> Result<(), RathError> {
-  if encoded.is_empty() {
-    return Ok(());
+  let response: YandexRevokeResponse<'_> =
+    serde_json::from_slice(encoded).map_err(|_| RathError::InvalidProviderResponse)?;
+  if response.error.is_some() {
+    return Err(
+      decode_oauth_200_error(ProviderKind::Yandex, encoded)
+        .unwrap_or(RathError::InvalidProviderResponse),
+    );
   }
-  let Ok(response) = serde_json::from_slice::<YandexRevokeResponse<'_>>(encoded) else {
-    return Err(RathError::InvalidProviderResponse);
-  };
-  if response.error.as_deref().is_some_and(|err| !err.is_empty())
-    && let Some(err) = decode_oauth_200_error(ProviderKind::Yandex, encoded)
-  {
-    return Err(err);
+  match response.status.as_deref() {
+    Some("ok") => Ok(()),
+    _ => Err(RathError::InvalidProviderResponse),
   }
-  if response
-    .status
-    .as_deref()
-    .is_some_and(|status| status.eq_ignore_ascii_case("error"))
-  {
-    return Err(RathError::InvalidProviderResponse);
-  }
-  Ok(())
 }
 
 #[derive(Deserialize)]
@@ -443,7 +425,6 @@ fn parse_profile(encoded: &[u8]) -> Result<VerifiedIdentity, RathError> {
     .filter(|id| is_valid_yandex_avatar_id(id))
     .map(build_yandex_avatar_url);
   let email = trim_non_empty(profile.default_email.as_deref());
-  let email_verified = email.as_ref().map(|_| true);
   let phone = profile
     .default_phone
     .as_ref()
@@ -457,7 +438,7 @@ fn parse_profile(encoded: &[u8]) -> Result<VerifiedIdentity, RathError> {
     username,
     avatar_url,
     email,
-    email_verified,
+    email_verified: None,
     phone,
     phone_verified: None,
     verified: None,
@@ -534,7 +515,7 @@ fn is_valid_yandex_device_id(id: &str) -> bool {
 
 fn is_valid_yandex_avatar_id(id: &str) -> bool {
   let Some((group, hash)) = id.split_once('/') else {
-    return false;
+    return !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
   };
   !group.is_empty()
     && !hash.is_empty()

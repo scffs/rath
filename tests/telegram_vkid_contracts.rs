@@ -386,7 +386,9 @@ mod telegram_contracts {
         "https://app.example/auth/telegram/callback",
       )
       .expect("start_authorization succeeds");
-    assert!(flow.nonce.is_some());
+    let debug = format!("{flow:?}");
+    assert!(!debug.contains(flow.state.as_str()));
+    assert!(!debug.contains(flow.nonce.as_ref().expect("Telegram nonce").as_str()));
     assert!(!flow.url.as_str().contains("?&"));
     assert!(
       flow
@@ -416,17 +418,15 @@ mod telegram_contracts {
     let state = CsrfState::generate();
     let pkce = PkcePair::generate();
     let nonce = Nonce::generate();
+    let start = AuthorizationStart::telegram();
+    let req = AuthorizationRequest::new(&start, "https://app.example/cb", &state, pkce.challenge());
+    assert_eq!(auth.authorization_url(req), Err(RathError::InvalidFlow));
+    let req = req.with_nonce(&nonce);
     let custom_url = auth
       .authorization_url(
-        AuthorizationRequest::new(
-          &AuthorizationStart::telegram(),
-          "https://app.example/cb",
-          &state,
-          pkce.challenge(),
-        )
-        .with_nonce(&nonce)
-        .with_scopes(&["openid", "ton:wallet"])
-        .with_extra_params(&[("lang", "en")]),
+        req
+          .with_scopes(&["openid", "ton:wallet"])
+          .with_extra_params(&[("lang", "en")]),
       )
       .expect("custom auth url");
     let custom_q: HashMap<_, _> = custom_url.query_pairs().into_owned().collect();
@@ -436,31 +436,29 @@ mod telegram_contracts {
     );
     assert_eq!(custom_q.get("lang").map(String::as_str), Some("en"));
 
-    assert_eq!(
-      auth
-        .authorization_url(AuthorizationRequest::new(
-          &AuthorizationStart::telegram(),
-          "https://app.example/cb",
-          &state,
-          pkce.challenge(),
-        ))
-        .err(),
-      Some(RathError::InvalidFlow)
+    for scopes in [&[][..], &["phone"][..], &["not-openid"][..]] {
+      assert_eq!(
+        auth.authorization_url(req.with_scopes(scopes)),
+        Err(RathError::InvalidFlow)
+      );
+    }
+    let eddsa = telegram_rath_with_static_jwks(&[TelegramSigningAlg::EdDsa]);
+    assert_eq!(eddsa.authorization_url(req), Err(RathError::InvalidFlow));
+    let url = eddsa
+      .authorization_url(req.with_scopes(&["openid"]))
+      .expect("EdDSA login");
+    assert!(
+      url
+        .query_pairs()
+        .any(|(key, value)| key == "scope" && value == "openid")
     );
-
-    let no_scope_url = auth
-      .authorization_url(
-        AuthorizationRequest::new(
-          &AuthorizationStart::telegram(),
-          "https://app.example/cb",
-          &state,
-          pkce.challenge(),
-        )
-        .with_nonce(&nonce)
-        .with_scopes(&[]),
-      )
-      .expect("empty scopes omit param");
-    assert!(!no_scope_url.query_pairs().any(|(k, _)| k == "scope"));
+    for alg in [TelegramSigningAlg::Rs256, TelegramSigningAlg::Es256] {
+      assert!(
+        telegram_rath_with_static_jwks(&[alg])
+          .authorization_url(req)
+          .is_ok()
+      );
+    }
   }
 
   fn assert_telegram_token_request(requests: &[super::CapturedRequest], expected_verifier: &str) {
@@ -791,6 +789,46 @@ mod telegram_contracts {
   }
 
   #[tokio::test]
+  async fn telegram_jwks_outage_requires_a_new_code_only_after_exchange() {
+    let token = sign_rs256(Some("oidc-1"), &json!({"sub": "test"}));
+    let payload = json!({"access_token":"issued","token_type":"Bearer","id_token":token});
+    let (addr, _, server) = spawn_sequential_server(vec![
+      json_response("200 OK", &payload.to_string()),
+      json_response("503 Service Unavailable", "{}"),
+    ])
+    .await;
+    let auth = Rath::builder()
+      .telegram(
+        TelegramConfig::new("tg-client", "tg-secret")
+          .with_token_url(format!("http://{addr}/token"))
+          .with_jwks_url(format!("http://{addr}/keys")),
+      )
+      .build()
+      .expect("client");
+    let nonce = Nonce::generate();
+    let callback = CallbackCode::Telegram {
+      code: "one-time".into(),
+    };
+    let result = auth
+      .exchange(
+        ExchangeRequest::new(
+          &callback,
+          "https://app.example/cb",
+          &CsrfState::generate(),
+          PkcePair::generate().verifier(),
+        )
+        .with_nonce(&nonce),
+      )
+      .await;
+    assert_eq!(result.err(), Some(RathError::AuthorizationRestartRequired));
+    assert_eq!(
+      auth.verify_telegram_id_token(&token, &nonce).await.err(),
+      Some(RathError::ProviderUnavailable)
+    );
+    server.await.expect("server completes");
+  }
+
+  #[tokio::test]
   async fn telegram_exchange_maps_flow_and_token_endpoint_errors() {
     let (addr, _, server) = spawn_sequential_server(vec![
       json_response("200 OK", r#"{"error":"invalid_grant"}"#),
@@ -1112,7 +1150,7 @@ mod vkid_contracts {
           pkce.challenge(),
         )
         .with_scopes(&["email"])
-        .with_extra_params(&[("custom", "val")]),
+        .with_extra_params(&[("custom", "кириллица +&=%?#")]),
       )
       .expect("overridden VK ID auth URL builds");
     let over_q: HashMap<_, _> = overridden.query_pairs().into_owned().collect();
@@ -1121,7 +1159,43 @@ mod vkid_contracts {
     assert_eq!(over_q.get("lang_id").map(String::as_str), Some("0"));
     assert_eq!(over_q.get("scheme").map(String::as_str), Some("light"));
     assert_eq!(over_q.get("prompt").map(String::as_str), Some("none"));
-    assert_eq!(over_q.get("custom").map(String::as_str), Some("val"));
+    assert_eq!(
+      over_q.get("custom").map(String::as_str),
+      Some("кириллица +&=%?#")
+    );
+  }
+
+  #[test]
+  fn extra_parameters_cannot_replace_protocol_or_provider_fields() {
+    let auth = Rath::builder()
+      .vkid(VkIdConfig::new("vk-client"))
+      .build()
+      .expect("client");
+    let start = AuthorizationStart::vkid(VkIdService::OkRu);
+    for key in [
+      "response_type",
+      "client_id",
+      "state",
+      "redirect_uri",
+      "scope",
+      "code_challenge",
+      "code_challenge_method",
+      "nonce",
+      "provider",
+    ] {
+      assert_eq!(
+        auth
+          .start_authorization_with(
+            &start,
+            "https://app.example/cb",
+            None,
+            &[(key, "duplicate")]
+          )
+          .err(),
+        Some(RathError::InvalidFlow),
+        "{key}"
+      );
+    }
   }
 
   fn assert_vkid_post_form_wire(
@@ -1257,6 +1331,7 @@ mod vkid_contracts {
 
     assert_eq!(result.identity.provider, ProviderKind::VkId);
     assert_eq!(result.identity.subject, "777001");
+    assert_eq!(result.identity.provider_numeric_id, Some(777_001));
     assert_eq!(result.identity.display_name, "Ivan Petrov");
     assert_eq!(
       result.identity.avatar_url.as_deref(),
@@ -1405,12 +1480,12 @@ mod vkid_contracts {
         code: Some(OAuthErrorCode::InvalidToken),
         status: Some(200),
       },
-      RathError::ProviderUnavailable,
+      RathError::AuthorizationRestartRequired,
       RathError::ProviderRejected {
         code: Some(OAuthErrorCode::InvalidToken),
         status: Some(400),
       },
-      RathError::ProviderUnavailable,
+      RathError::AuthorizationRestartRequired,
       RathError::InvalidProviderResponse,
     ] {
       assert_eq!(auth.exchange(req()).await.err(), Some(want));
@@ -1660,6 +1735,8 @@ mod vkid_contracts {
       json_response("200 OK", r#"{"error":"invalid_token"}"#),
       json_response("200 OK", r#"{"response":1}"#),
       raw_response("200 OK", "Content-Type: text/html\r\n", "<html>oops</html>"),
+      json_response("200 OK", "{}"),
+      json_response("200 OK", r#"{"response":2}"#),
     ])
     .await;
 
@@ -1716,10 +1793,12 @@ mod vkid_contracts {
     );
 
     auth.logout_vkid(&acc_tok).await.expect("logout succeeds");
-    assert_eq!(
-      auth.logout_vkid(&acc_tok).await.err(),
-      Some(RathError::InvalidProviderResponse)
-    );
+    for _ in 0..3 {
+      assert_eq!(
+        auth.logout_vkid(&acc_tok).await,
+        Err(RathError::InvalidProviderResponse)
+      );
+    }
 
     server.await.expect("server completes");
 

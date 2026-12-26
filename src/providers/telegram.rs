@@ -141,14 +141,22 @@ impl TelegramProvider {
       self.default_scope.as_ref()
     };
 
+    let eddsa_only = self.validations.rs256.is_none() && self.validations.es256.is_none();
+    if !scope.split_ascii_whitespace().any(|name| name == "openid")
+      || (eddsa_only && scope != "openid")
+    {
+      return Err(RathError::InvalidFlow);
+    }
+
     build_authorization_url(&AuthUrlParams {
       base: &self.authorization_url,
       client_id: &self.client_id,
       redirect_uri: request.redirect_uri,
-      scope: (!scope.is_empty()).then_some(scope),
+      scope: Some(scope),
       state: request.state,
       pkce_challenge: Some(request.pkce_challenge),
       nonce: Some(nonce),
+      provider_params: &[],
       extra_params: request.extra_params,
     })
   }
@@ -186,7 +194,8 @@ impl TelegramProvider {
     let token = decode_token_response(&body)?;
     let identity = self
       .verify_id_token_claims(&token.id_token, nonce, false)
-      .await?;
+      .await
+      .map_err(RathError::after_code_exchange)?;
     let tokens = TokenSet {
       access_token: cow_to_secret(token.access_token),
       token_type: token.token_type.into_owned(),

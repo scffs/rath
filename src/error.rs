@@ -194,13 +194,30 @@ pub enum RathError {
   /// Provider could not be reached, timed out, rate-limited, or returned a 5xx status.
   #[error("external provider is unavailable")]
   ProviderUnavailable,
+  /// Login could not finish after the provider redeemed the code. Start a new authorization flow.
+  #[error("identity service unavailable after code exchange, restart authorization")]
+  AuthorizationRestartRequired,
   /// Provider returned an unparseable, oversized, or protocol-violating response.
   #[error("external provider response is invalid")]
   InvalidProviderResponse,
 }
 
 impl RathError {
-  /// Reports whether retrying this operation later may succeed.
+  #[cfg(any(
+    feature = "telegram",
+    feature = "yandex",
+    feature = "vkid",
+    feature = "github"
+  ))]
+  pub(crate) fn after_code_exchange(self) -> Self {
+    match self {
+      Self::ProviderUnavailable => Self::AuthorizationRestartRequired,
+      other => other,
+    }
+  }
+
+  /// Reports whether the failure is transient. A timeout does not guarantee that
+  /// a one-time code or rotating refresh token is still usable.
   #[must_use]
   pub const fn is_retryable(&self) -> bool {
     match self {
@@ -210,6 +227,7 @@ impl RathError {
       | Self::UnsupportedOperation
       | Self::InvalidFlow
       | Self::InvalidIdentity
+      | Self::AuthorizationRestartRequired
       | Self::UserDenied { .. }
       | Self::ProviderRejected { .. }
       | Self::InvalidProviderResponse => false,

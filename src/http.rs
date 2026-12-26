@@ -1,10 +1,4 @@
 use std::ops::Deref;
-#[cfg(any(
-  feature = "telegram",
-  feature = "yandex",
-  feature = "vkid",
-  feature = "github"
-))]
 use std::time::Duration;
 
 #[cfg(any(feature = "telegram", feature = "yandex"))]
@@ -50,7 +44,7 @@ use tracing::{debug, warn};
   feature = "vkid",
   feature = "github"
 ))]
-use url::{Url, form_urlencoded};
+use url::Url;
 
 #[cfg(any(
   feature = "telegram",
@@ -78,13 +72,7 @@ const PROVIDER_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
   feature = "github"
 ))]
 const PROVIDER_READ_TIMEOUT: Duration = Duration::from_secs(10);
-#[cfg(any(
-  feature = "telegram",
-  feature = "yandex",
-  feature = "vkid",
-  feature = "github"
-))]
-const PROVIDER_REQUEST_TIMEOUT: Duration = Duration::from_secs(14);
+pub(crate) const PROVIDER_REQUEST_TIMEOUT: Duration = Duration::from_secs(14);
 #[cfg(any(
   feature = "telegram",
   feature = "yandex",
@@ -300,7 +288,7 @@ pub(crate) fn build_http_client(proxy_url: Option<&SecretString>) -> Result<Clie
   })
 }
 
-/// Parameters for building a pre-sized OAuth 2.0 / OIDC authorization URL without reallocations.
+/// Standard, provider-specific, and caller-supplied authorization parameters.
 #[cfg(any(
   feature = "telegram",
   feature = "yandex",
@@ -315,10 +303,11 @@ pub(crate) struct AuthUrlParams<'a> {
   pub(crate) state: &'a CsrfState,
   pub(crate) pkce_challenge: Option<PkceChallenge>,
   pub(crate) nonce: Option<&'a Nonce>,
+  pub(crate) provider_params: &'a [(&'a str, &'a str)],
   pub(crate) extra_params: &'a [(&'a str, &'a str)],
 }
 
-/// Builds an OAuth 2.0 / OIDC authorization URL using a pre-sized query buffer (zero reallocs).
+/// Appends encoded parameters directly to a copy of the validated provider endpoint.
 #[cfg(any(
   feature = "telegram",
   feature = "yandex",
@@ -326,51 +315,47 @@ pub(crate) struct AuthUrlParams<'a> {
   feature = "github"
 ))]
 pub(crate) fn build_authorization_url(params: &AuthUrlParams<'_>) -> Result<Url, RathError> {
-  let scope = params.scope.map(str::trim).filter(|s| !s.is_empty());
-  let mut estimated = params.base.as_str().len()
-    + 128
-    + params.client_id.len()
-    + params.redirect_uri.len() * 2
-    + params.state.as_str().len()
-    + scope.map_or(0, |s| s.len() + 16)
-    + params.nonce.map_or(0, |n| n.as_str().len() + 12);
-  for &(k, v) in params.extra_params {
-    estimated = estimated.saturating_add(k.len() + v.len() * 2 + 4);
+  for &(key, _) in params.extra_params {
+    if matches!(
+      key,
+      "response_type"
+        | "client_id"
+        | "redirect_uri"
+        | "scope"
+        | "state"
+        | "code_challenge"
+        | "code_challenge_method"
+        | "nonce"
+    ) || params.provider_params.iter().any(|&(name, _)| name == key)
+    {
+      return Err(RathError::InvalidFlow);
+    }
   }
 
-  let mut raw = String::with_capacity(estimated);
-  raw.push_str(params.base.as_str());
-  raw.push(if params.base.query().is_some() {
-    '&'
-  } else {
-    '?'
-  });
-
+  let mut url = params.base.clone();
   {
-    let query_start = raw.len();
-    let mut serializer = form_urlencoded::Serializer::for_suffix(&mut raw, query_start);
-    serializer
+    let mut query = url.query_pairs_mut();
+    query
       .append_pair("response_type", "code")
       .append_pair("client_id", params.client_id)
       .append_pair("redirect_uri", params.redirect_uri);
-    if let Some(scope_value) = scope {
-      serializer.append_pair("scope", scope_value);
+    if let Some(scope) = params.scope.map(str::trim).filter(|s| !s.is_empty()) {
+      query.append_pair("scope", scope);
     }
-    serializer.append_pair("state", params.state.as_str());
+    query.append_pair("state", params.state.as_str());
     if let Some(challenge) = params.pkce_challenge {
-      serializer
+      query
         .append_pair("code_challenge", challenge.as_str())
         .append_pair("code_challenge_method", "S256");
     }
     if let Some(nonce) = params.nonce {
-      serializer.append_pair("nonce", nonce.as_str());
+      query.append_pair("nonce", nonce.as_str());
     }
-    for &(key, value) in params.extra_params {
-      serializer.append_pair(key, value);
-    }
+    query
+      .extend_pairs(params.provider_params)
+      .extend_pairs(params.extra_params);
   }
-
-  Url::parse(&raw).map_err(|error| RathError::InvalidConfig(ConfigError::InvalidUrl(error)))
+  Ok(url)
 }
 
 #[cfg(any(
@@ -470,12 +455,15 @@ pub(crate) fn decode_oauth_200_error(kind: ProviderKind, encoded: &[u8]) -> Opti
   feature = "vkid",
   feature = "github"
 ))]
-pub(crate) fn is_rate_limited_403(headers: &HeaderMap) -> bool {
-  headers.contains_key(header::RETRY_AFTER)
-    || headers
-      .get("x-ratelimit-remaining")
-      .and_then(|value| value.to_str().ok())
-      .is_some_and(|value| value.trim() == "0")
+fn is_unavailable(status: StatusCode, headers: &HeaderMap) -> bool {
+  status == StatusCode::TOO_MANY_REQUESTS
+    || status.is_server_error()
+    || (status == StatusCode::FORBIDDEN
+      && (headers.contains_key(header::RETRY_AFTER)
+        || headers
+          .get("x-ratelimit-remaining")
+          .and_then(|value| value.to_str().ok())
+          .is_some_and(|value| value.trim() == "0")))
 }
 
 #[cfg(any(
@@ -484,18 +472,7 @@ pub(crate) fn is_rate_limited_403(headers: &HeaderMap) -> bool {
   feature = "vkid",
   feature = "github"
 ))]
-pub(crate) fn map_error_status(
-  status: StatusCode,
-  headers: &HeaderMap,
-  encoded: &[u8],
-) -> RathError {
-  if status == StatusCode::TOO_MANY_REQUESTS
-    || status.is_server_error()
-    || (status == StatusCode::FORBIDDEN && is_rate_limited_403(headers))
-  {
-    return RathError::ProviderUnavailable;
-  }
-
+fn map_error_status(status: StatusCode, encoded: &[u8]) -> RathError {
   if let Ok(payload) = serde_json::from_slice::<OAuthErrorPayload>(encoded)
     && !payload.error.is_empty()
   {
@@ -535,10 +512,12 @@ pub(crate) async fn exchange_token(
   })?;
 
   let status = response.status();
-  let headers = response.headers().clone();
   debug!(provider = provider_name, status = %status, "Provider token endpoint responded");
 
   if !status.is_success() {
+    if is_unavailable(status, response.headers()) {
+      return Err(RathError::ProviderUnavailable);
+    }
     let body = read_response_body(response, TOKEN_RESPONSE_MAX_BYTES)
       .await
       .map_err(|error| {
@@ -551,7 +530,7 @@ pub(crate) async fn exchange_token(
         error.rath_error()
       })?;
 
-    return Err(map_error_status(status, &headers, &body));
+    return Err(map_error_status(status, &body));
   }
 
   read_response_body(response, TOKEN_RESPONSE_MAX_BYTES)
@@ -568,7 +547,19 @@ pub(crate) async fn exchange_token(
 }
 
 #[cfg(any(feature = "yandex", feature = "vkid", feature = "github"))]
-pub(crate) async fn fetch_user_info_bytes(
+pub(crate) async fn fetch_user_info<T>(
+  kind: ProviderKind,
+  request: RequestBuilder,
+  parse: impl FnOnce(&[u8]) -> Result<T, RathError>,
+) -> Result<T, RathError> {
+  fetch_user_info_bytes(kind, request)
+    .await
+    .and_then(|body| parse(&body))
+    .map_err(RathError::after_code_exchange)
+}
+
+#[cfg(any(feature = "yandex", feature = "vkid", feature = "github"))]
+async fn fetch_user_info_bytes(
   kind: ProviderKind,
   request: RequestBuilder,
 ) -> Result<ResponseBody, RathError> {
@@ -584,12 +575,8 @@ pub(crate) async fn fetch_user_info_bytes(
   })?;
 
   let status = response.status();
-  let headers = response.headers().clone();
   if !status.is_success() {
-    if status == StatusCode::TOO_MANY_REQUESTS
-      || status.is_server_error()
-      || (status == StatusCode::FORBIDDEN && is_rate_limited_403(&headers))
-    {
+    if is_unavailable(status, response.headers()) {
       warn!(provider = provider_name, %status, "Provider user info endpoint unavailable or rate-limited");
       return Err(RathError::ProviderUnavailable);
     }
@@ -597,6 +584,15 @@ pub(crate) async fn fetch_user_info_bytes(
     let body = read_response_body(response, USER_INFO_RESPONSE_MAX_BYTES)
       .await
       .unwrap_or(ResponseBody::Empty);
+
+    #[cfg(feature = "github")]
+    if kind == ProviderKind::Github
+      && status == StatusCode::FORBIDDEN
+      && serde_json::from_slice::<GithubApiError>(&body)
+        .is_ok_and(|error| error.message.contains("secondary rate limit"))
+    {
+      return Err(RathError::ProviderUnavailable);
+    }
 
     if let Ok(payload) = serde_json::from_slice::<OAuthErrorPayload>(&body)
       && !payload.error.is_empty()
@@ -633,6 +629,12 @@ pub(crate) async fn fetch_user_info_bytes(
       );
       error.rath_error()
     })
+}
+
+#[cfg(feature = "github")]
+#[derive(Deserialize)]
+struct GithubApiError {
+  message: String,
 }
 
 #[derive(Debug)]
@@ -802,9 +804,8 @@ mod tests {
 
   use super::{
     AuthUrlParams, ResponseBody, ResponseBodyError, append_response_chunk, build_authorization_url,
-    classify_oauth_error, decode_oauth_200_error, exchange_token, is_rate_limited_403,
-    map_error_status, parse_endpoint, parse_proxy_url, read_response_body, validate_client_id,
-    validate_secret,
+    classify_oauth_error, decode_oauth_200_error, exchange_token, is_unavailable, map_error_status,
+    parse_endpoint, parse_proxy_url, read_response_body, validate_client_id, validate_secret,
   };
   use crate::{
     error::{ConfigError, OAuthErrorCode, RathError},
@@ -876,23 +877,19 @@ mod tests {
     );
 
     let mut headers = HeaderMap::new();
-    assert!(!is_rate_limited_403(&headers));
+    assert!(!is_unavailable(StatusCode::FORBIDDEN, &headers));
     headers.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
-    assert!(is_rate_limited_403(&headers));
+    assert!(is_unavailable(StatusCode::FORBIDDEN, &headers));
 
     assert_eq!(
-      map_error_status(StatusCode::FORBIDDEN, &headers, b"{}"),
-      RathError::ProviderUnavailable
-    );
-    assert_eq!(
-      map_error_status(StatusCode::BAD_REQUEST, &HeaderMap::new(), b"not-json"),
+      map_error_status(StatusCode::BAD_REQUEST, b"not-json"),
       RathError::ProviderRejected {
         code: None,
         status: Some(400),
       }
     );
     assert_eq!(
-      map_error_status(StatusCode::MOVED_PERMANENTLY, &HeaderMap::new(), b"{}"),
+      map_error_status(StatusCode::MOVED_PERMANENTLY, b"{}"),
       RathError::ProviderUnavailable
     );
     assert_eq!(
@@ -939,7 +936,8 @@ mod tests {
       state: &state,
       pkce_challenge: Some(pkce.challenge()),
       nonce: Some(&nonce),
-      extra_params: &[("provider", "vkid"), ("prompt", "login")],
+      provider_params: &[("provider", "vkid")],
+      extra_params: &[("prompt", "login")],
     })
     .expect("authorization url builds");
     assert!(!built.as_str().contains("?&"));
@@ -959,6 +957,7 @@ mod tests {
       state: &state,
       pkce_challenge: None,
       nonce: None,
+      provider_params: &[],
       extra_params: &[],
     })
     .expect("appended authorization url builds");

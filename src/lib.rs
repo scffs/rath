@@ -78,6 +78,7 @@ pub use crate::{
     ExchangeRequest, ExchangeResult, GithubPrompt, ProviderKind, RefreshTokenRequest,
     RevokeTokenRequest, TelegramSigningAlg, TokenSet, UnknownProvider, UnknownVkIdService,
     VerifiedIdentity, VkIdPrompt, VkIdScheme, VkIdService, YandexDomain, parse_callback,
+    parse_callback_with_state,
   },
 };
 
@@ -114,6 +115,7 @@ impl RathBuilder {
 
   /// Reuses a caller-supplied [`reqwest::Client`] for direct (non-proxied) provider requests.
   ///
+  /// Configure the supplied client with redirects disabled and a total request timeout.
   /// Providers configured with a `proxy_url` still build an isolated proxied client.
   #[must_use]
   pub fn http_client(mut self, client: reqwest::Client) -> Self {
@@ -332,7 +334,9 @@ impl Rath {
   /// [`RathError::UserDenied`] if the user canceled authorization,
   /// [`RathError::ProviderRejected`] if the code/grant was rejected,
   /// [`RathError::InvalidIdentity`] if the returned profile or ID token fails verification,
-  /// [`RathError::ProviderUnavailable`] for network/timeout/rate-limit/5xx failures, or
+  /// [`RathError::ProviderUnavailable`] for transient token endpoint failures,
+  /// [`RathError::AuthorizationRestartRequired`] when the identity service is unavailable
+  /// after the code was redeemed, or
   /// [`RathError::InvalidProviderResponse`] for malformed or oversized upstream payloads.
   pub async fn exchange(&self, request: ExchangeRequest<'_>) -> Result<ExchangeResult, RathError> {
     self
@@ -341,7 +345,8 @@ impl Rath {
       .await
   }
 
-  /// Verifies a Telegram OIDC ID token directly (for `telegram-login.js` and native SDK integrations).
+  /// Verifies a Telegram OIDC ID token directly when the integration supports
+  /// a server-generated nonce. Tokens without that nonce are rejected.
   ///
   /// # Errors
   /// Returns [`RathError::ProviderNotFound`] if Telegram is not enabled,
@@ -376,7 +381,9 @@ impl Rath {
       .await
   }
 
-  /// Revokes an access token on providers that support token revocation (Yandex, VK ID).
+  /// Revokes an access token on Yandex or VK ID.
+  ///
+  /// Yandex requires a client secret and a token issued for a specific device (`device_id`).
   ///
   /// # Errors
   /// Returns [`RathError::ProviderNotFound`] if the provider is not enabled,
