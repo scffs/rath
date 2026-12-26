@@ -202,6 +202,7 @@ impl YandexConfig {
   }
 
   /// Sets non-blocking scopes sent in the `optional_scope` parameter.
+  /// Rath omits any permission requested as required for the current login.
   #[must_use]
   pub fn with_optional_scopes<I, S>(mut self, scopes: I) -> Self
   where
@@ -398,7 +399,8 @@ pub struct GithubConfig {
   pub client_secret: SecretString,
   /// Scopes requested during authorization; defaults to `Some(["read:user"])`. Set to `None` for GitHub Apps.
   pub scopes: Option<Vec<String>>,
-  /// When `true`, queries `GET /user/emails` if `/user` omits a verified email and selects `primary && verified`.
+  /// When enabled, returns only a verified primary address from `GET /user/emails`.
+  /// Skips the lookup when the reported OAuth grant excludes email access.
   pub fetch_primary_email: bool,
   /// Enables RFC 7636 PKCE `S256` (default `true`; disable only for legacy GHES <= 3.20).
   pub pkce_enabled: bool,
@@ -455,7 +457,9 @@ impl GithubConfig {
   }
 
   /// Enables or disables fetching `GET /user/emails` to resolve a user's primary verified email.
-  /// OAuth Apps must request `user:email` or `user`. For GitHub Apps, use [`Self::without_scopes`].
+  /// OAuth Apps must request `user:email` or `user`. GitHub Apps can use
+  /// [`Self::without_scopes`] or `offline_access` with the email account permission.
+  /// The lookup reads up to ten pages of 100 addresses and 128 KiB in total.
   #[must_use]
   pub const fn with_fetch_primary_email(mut self, enabled: bool) -> Self {
     self.fetch_primary_email = enabled;

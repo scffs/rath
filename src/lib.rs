@@ -369,7 +369,8 @@ impl Rath {
   ///
   /// # Errors
   /// Returns [`RathError::ProviderNotFound`] if the provider is not enabled,
-  /// [`RathError::UnsupportedOperation`] if the provider does not support token refresh,
+  /// [`RathError::UnsupportedOperation`] if the provider does not support token refresh
+  /// or if a GitHub refresh requests scopes,
   /// or transport/protocol errors on upstream failure.
   pub async fn refresh_token(
     &self,
