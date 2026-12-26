@@ -430,7 +430,6 @@ fn parse_profile(encoded: &[u8]) -> Result<VerifiedIdentity, RathError> {
     .filter(|id| is_valid_yandex_avatar_id(id))
     .map(build_yandex_avatar_url);
   let email = trim_non_empty(profile.default_email.as_deref());
-  let email_verified = email.as_ref().map(|_| true);
   let phone = profile
     .default_phone
     .as_ref()
@@ -444,7 +443,7 @@ fn parse_profile(encoded: &[u8]) -> Result<VerifiedIdentity, RathError> {
     username,
     avatar_url,
     email,
-    email_verified,
+    email_verified: None,
     phone,
     phone_verified: None,
     verified: None,
@@ -521,7 +520,7 @@ fn is_valid_yandex_device_id(id: &str) -> bool {
 
 fn is_valid_yandex_avatar_id(id: &str) -> bool {
   let Some((group, hash)) = id.split_once('/') else {
-    return false;
+    return !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
   };
   !group.is_empty()
     && !hash.is_empty()

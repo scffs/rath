@@ -1335,6 +1335,7 @@ mod vkid_contracts {
 
     assert_eq!(result.identity.provider, ProviderKind::VkId);
     assert_eq!(result.identity.subject, "777001");
+    assert_eq!(result.identity.provider_numeric_id, Some(777_001));
     assert_eq!(result.identity.display_name, "Ivan Petrov");
     assert_eq!(
       result.identity.avatar_url.as_deref(),

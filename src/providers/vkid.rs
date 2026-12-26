@@ -584,7 +584,7 @@ fn parse_user_info(
   Ok(VerifiedIdentity {
     provider: ProviderKind::VkId,
     subject,
-    provider_numeric_id: None,
+    provider_numeric_id: Some(expected_user_id),
     display_name,
     username: None,
     avatar_url: trim_non_empty(user.avatar.as_deref()),

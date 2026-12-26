@@ -515,7 +515,7 @@ mod yandex_contracts {
       Some("https://avatars.yandex.net/get-yapic/31804/BYkogAC6AoB17bN1HKRFAyKiM4-1/islands-200")
     );
     assert_eq!(result.identity.email.as_deref(), Some("ivan@yandex.ru"));
-    assert_eq!(result.identity.email_verified, Some(true));
+    assert_eq!(result.identity.email_verified, None);
     assert_eq!(result.identity.phone.as_deref(), Some("+79037659418"));
     assert_eq!(result.identity.phone_verified, None);
     assert_eq!(result.identity.verified, None);
@@ -651,6 +651,12 @@ mod yandex_contracts {
   #[tokio::test]
   async fn yandex_profile_fallbacks_and_strict_avatar_validation() {
     let cases = [
+      (
+        r#"{"id":"1000034426","is_avatar_empty":false,"default_avatar_id":"131652443"}"#,
+        "Yandex",
+        Some("https://avatars.yandex.net/get-yapic/131652443/islands-200"),
+      ),
+      (r#"{"id":"10","default_avatar_id":""}"#, "Yandex", None),
       (
         r#"{"id":"1","real_name":"Real Name","first_name":"A","last_name":"B","is_avatar_empty":true,"default_avatar_id":"31804/valid-1"}"#,
         "Real Name",
