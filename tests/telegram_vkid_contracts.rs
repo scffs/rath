@@ -1739,6 +1739,8 @@ mod vkid_contracts {
       json_response("200 OK", r#"{"error":"invalid_token"}"#),
       json_response("200 OK", r#"{"response":1}"#),
       raw_response("200 OK", "Content-Type: text/html\r\n", "<html>oops</html>"),
+      json_response("200 OK", "{}"),
+      json_response("200 OK", r#"{"response":2}"#),
     ])
     .await;
 
@@ -1795,10 +1797,12 @@ mod vkid_contracts {
     );
 
     auth.logout_vkid(&acc_tok).await.expect("logout succeeds");
-    assert_eq!(
-      auth.logout_vkid(&acc_tok).await.err(),
-      Some(RathError::InvalidProviderResponse)
-    );
+    for _ in 0..3 {
+      assert_eq!(
+        auth.logout_vkid(&acc_tok).await,
+        Err(RathError::InvalidProviderResponse)
+      );
+    }
 
     server.await.expect("server completes");
 

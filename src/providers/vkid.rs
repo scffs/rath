@@ -483,14 +483,14 @@ fn parse_action_response(encoded: &[u8]) -> Result<(), RathError> {
     );
   }
 
-  if action.response == Some(0) {
-    return Err(RathError::ProviderRejected {
+  match action.response {
+    Some(1) => Ok(()),
+    Some(0) => Err(RathError::ProviderRejected {
       code: None,
       status: Some(200),
-    });
+    }),
+    _ => Err(RathError::InvalidProviderResponse),
   }
-
-  Ok(())
 }
 
 #[derive(Deserialize)]

@@ -379,7 +379,9 @@ impl Rath {
       .await
   }
 
-  /// Revokes an access token on providers that support token revocation (Yandex, VK ID).
+  /// Revokes an access token on Yandex or VK ID.
+  ///
+  /// Yandex requires a client secret and a token issued for a specific device (`device_id`).
   ///
   /// # Errors
   /// Returns [`RathError::ProviderNotFound`] if the provider is not enabled,

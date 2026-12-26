@@ -251,27 +251,29 @@ impl YandexProvider {
   }
 
   pub(crate) async fn revoke_token(&self, access_token: &SecretString) -> Result<(), RathError> {
+    let secret = self
+      .client_secret
+      .as_ref()
+      .ok_or(RathError::UnsupportedOperation)?;
     let raw_token = access_token.expose_secret();
-    if raw_token.trim().is_empty() {
+    if !is_valid_access_token(raw_token) {
       return Err(RathError::InvalidFlow);
     }
 
-    let mut form = [("", ""); 3];
-    let mut len = 0;
-    form[len] = ("access_token", raw_token);
-    len += 1;
-    if self.basic_auth.is_none() {
-      form[len] = ("client_id", self.client_id.as_ref());
-      len += 1;
-      if let Some(ref secret) = self.client_secret {
-        form[len] = ("client_secret", secret.expose_secret());
-        len += 1;
-      }
-    }
+    let form = [
+      ("access_token", raw_token),
+      ("client_id", self.client_id.as_ref()),
+      ("client_secret", secret.expose_secret()),
+    ];
+    let fields = if self.basic_auth.is_some() {
+      &form[..1]
+    } else {
+      &form[..]
+    };
 
     let body = exchange_token(
       ProviderKind::Yandex,
-      self.post_authenticated(&self.revoke_url, &form[..len]),
+      self.post_authenticated(&self.revoke_url, fields),
     )
     .await?;
 
@@ -350,25 +352,18 @@ struct YandexRevokeResponse<'a> {
 }
 
 fn validate_revoke_response(encoded: &[u8]) -> Result<(), RathError> {
-  if encoded.is_empty() {
-    return Ok(());
+  let response: YandexRevokeResponse<'_> =
+    serde_json::from_slice(encoded).map_err(|_| RathError::InvalidProviderResponse)?;
+  if response.error.is_some() {
+    return Err(
+      decode_oauth_200_error(ProviderKind::Yandex, encoded)
+        .unwrap_or(RathError::InvalidProviderResponse),
+    );
   }
-  let Ok(response) = serde_json::from_slice::<YandexRevokeResponse<'_>>(encoded) else {
-    return Err(RathError::InvalidProviderResponse);
-  };
-  if response.error.as_deref().is_some_and(|err| !err.is_empty())
-    && let Some(err) = decode_oauth_200_error(ProviderKind::Yandex, encoded)
-  {
-    return Err(err);
+  match response.status.as_deref() {
+    Some("ok") => Ok(()),
+    _ => Err(RathError::InvalidProviderResponse),
   }
-  if response
-    .status
-    .as_deref()
-    .is_some_and(|status| status.eq_ignore_ascii_case("error"))
-  {
-    return Err(RathError::InvalidProviderResponse);
-  }
-  Ok(())
 }
 
 #[derive(Deserialize)]

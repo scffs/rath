@@ -868,13 +868,12 @@ mod yandex_contracts {
   async fn yandex_revoke_token_handles_success_and_error_payloads() {
     let server = MockServer::spawn(vec![
       MockResponse::json(r#"{"status":"ok"}"#),
-      MockResponse::Plain {
-        status: "200 OK",
-        headers: vec![],
-        body: String::new(),
-      },
+      MockResponse::json(r#"{"status":"ok"}"#),
       MockResponse::json(r#"{"status":"error","error":"invalid_token"}"#),
-      MockResponse::json(r#"{"status":"error"}"#),
+      MockResponse::json(r#"{"status":"ok","error":"invalid_token","error_description":42}"#),
+      MockResponse::json(r#"{"status":"failed"}"#),
+      MockResponse::json("{}"),
+      MockResponse::json(""),
       MockResponse::json("not-json"),
     ])
     .await;
@@ -894,38 +893,26 @@ mod yandex_contracts {
       .expect("public Yandex build");
 
     let access_tok = SecretString::from("acc-to-revoke".to_owned());
-    form_auth
-      .revoke_token(RevokeTokenRequest::new(ProviderKind::Yandex, &access_tok))
-      .await
-      .expect("form revoke ok");
-    basic_auth
-      .revoke_token(RevokeTokenRequest::new(ProviderKind::Yandex, &access_tok))
-      .await
-      .expect("basic revoke empty 200 ok");
+    let req = RevokeTokenRequest::new(ProviderKind::Yandex, &access_tok);
     assert_eq!(
-      pub_auth
-        .revoke_token(RevokeTokenRequest::new(ProviderKind::Yandex, &access_tok))
-        .await
-        .err(),
-      Some(RathError::ProviderRejected {
+      pub_auth.revoke_token(req).await,
+      Err(RathError::UnsupportedOperation)
+    );
+    form_auth.revoke_token(req).await.expect("form revoke");
+    basic_auth.revoke_token(req).await.expect("basic revoke");
+    assert_eq!(
+      form_auth.revoke_token(req).await,
+      Err(RathError::ProviderRejected {
         code: Some(OAuthErrorCode::InvalidToken),
         status: Some(200),
       })
     );
-    assert_eq!(
-      form_auth
-        .revoke_token(RevokeTokenRequest::new(ProviderKind::Yandex, &access_tok))
-        .await
-        .err(),
-      Some(RathError::InvalidProviderResponse)
-    );
-    assert_eq!(
-      form_auth
-        .revoke_token(RevokeTokenRequest::new(ProviderKind::Yandex, &access_tok))
-        .await
-        .err(),
-      Some(RathError::InvalidProviderResponse)
-    );
+    for _ in 0..5 {
+      assert_eq!(
+        form_auth.revoke_token(req).await,
+        Err(RathError::InvalidProviderResponse)
+      );
+    }
     let blank = SecretString::from(" ".to_owned());
     assert_eq!(
       form_auth
@@ -945,7 +932,14 @@ mod yandex_contracts {
       Some("acc-to-revoke")
     );
     assert!(captured[1].header("authorization").is_some());
-    assert!(!captured[2].form_params().contains_key("client_secret"));
+    assert!(!captured[1].form_params().contains_key("client_secret"));
+    assert_eq!(
+      captured[0]
+        .form_params()
+        .get("client_secret")
+        .map(String::as_str),
+      Some("ya-secret")
+    );
   }
 
   #[tokio::test]
