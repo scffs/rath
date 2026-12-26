@@ -424,6 +424,7 @@ impl OAuthErrorPayload {
   feature = "github"
 ))]
 pub(crate) fn classify_oauth_error(
+  kind: ProviderKind,
   code: &OAuthErrorCode,
   description: Option<String>,
   status: Option<u16>,
@@ -445,9 +446,12 @@ pub(crate) fn classify_oauth_error(
     | OAuthErrorCode::TemporarilyUnavailable
     | OAuthErrorCode::SlowDown => RathError::ProviderUnavailable,
 
-    OAuthErrorCode::AccessDenied => RathError::UserDenied { description },
+    OAuthErrorCode::AccessDenied if kind != ProviderKind::VkId => {
+      RathError::UserDenied { description }
+    }
 
-    OAuthErrorCode::InvalidRequest
+    OAuthErrorCode::AccessDenied
+    | OAuthErrorCode::InvalidRequest
     | OAuthErrorCode::InvalidGrant
     | OAuthErrorCode::InvalidToken
     | OAuthErrorCode::InvalidIdToken
@@ -489,6 +493,7 @@ pub(crate) fn decode_oauth_200_error(kind: ProviderKind, encoded: &[u8]) -> Opti
     "Provider endpoint returned an OAuth error in HTTP 200 response"
   );
   Some(classify_oauth_error(
+    kind,
     &code,
     payload.error_description,
     Some(200),
@@ -519,7 +524,12 @@ fn map_error_status(kind: ProviderKind, status: StatusCode, encoded: &[u8]) -> R
     && !payload.error.is_empty()
   {
     let code = payload.code(kind);
-    return classify_oauth_error(&code, payload.error_description, Some(status.as_u16()));
+    return classify_oauth_error(
+      kind,
+      &code,
+      payload.error_description,
+      Some(status.as_u16()),
+    );
   }
 
   if status.is_client_error() {
@@ -576,7 +586,7 @@ pub(crate) async fn exchange_token(
   }
 
   // An accepted (202) or partial response cannot confirm token issuance or revocation.
-  if !matches!(status, StatusCode::OK | StatusCode::NO_CONTENT) {
+  if status != StatusCode::OK {
     return Err(RathError::InvalidProviderResponse);
   }
   read_response_body(response, TOKEN_RESPONSE_MAX_BYTES)
@@ -656,6 +666,7 @@ pub(crate) async fn user_info_response(
     {
       let code = payload.code(kind);
       return Err(classify_oauth_error(
+        kind,
         &code,
         payload.error_description,
         Some(status.as_u16()),
@@ -961,14 +972,24 @@ mod tests {
       RathError::ProviderUnavailable
     );
     assert_eq!(
-      classify_oauth_error(&OAuthErrorCode::Other("custom".into()), None, Some(400)),
+      classify_oauth_error(
+        ProviderKind::Github,
+        &OAuthErrorCode::Other("custom".into()),
+        None,
+        Some(400)
+      ),
       RathError::ProviderRejected {
         code: Some(OAuthErrorCode::Other("custom".into())),
         status: Some(400),
       }
     );
     assert_eq!(
-      classify_oauth_error(&OAuthErrorCode::Other("custom".into()), None, Some(200)),
+      classify_oauth_error(
+        ProviderKind::Github,
+        &OAuthErrorCode::Other("custom".into()),
+        None,
+        Some(200)
+      ),
       RathError::InvalidProviderResponse
     );
     assert_eq!(

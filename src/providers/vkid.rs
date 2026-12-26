@@ -1,7 +1,7 @@
-use std::{borrow::Cow, time::Duration};
+use std::{borrow::Cow, net::IpAddr, time::Duration};
 
 use reqwest::Client;
-use secrecy::{ExposeSecret as _, SecretString};
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use tracing::warn;
 use url::Url;
@@ -10,10 +10,11 @@ use crate::{
   config::VkIdConfig,
   error::RathError,
   http::{
-    AuthUrlParams, ResponseBody, build_authorization_url, decode_oauth_200_error, exchange_token,
+    AuthUrlParams, build_authorization_url, decode_oauth_200_error, exchange_token,
     fetch_user_info, full_name, is_valid_access_token, parse_endpoint, profile_avatar,
     split_scopes, trim_non_empty, validate_client_id, validate_refresh_token, validate_secret,
   },
+  pkce::CsrfState,
   types::{
     AuthorizationRequest, AuthorizationStart, CallbackCode, ExchangeRequest, ExchangeResult,
     ProviderKind, RefreshTokenRequest, TokenSet, VerifiedIdentity, VkIdPrompt, VkIdScheme,
@@ -137,42 +138,23 @@ impl VkIdProvider {
     let device_id = validate_vkid_device_id(device_id.as_deref())?;
     let client_ip = validate_client_ip(request.client_ip)?;
 
-    let mut form = [("", ""); 9];
-    let mut len = 0_usize;
-    form[len] = ("grant_type", "authorization_code");
-    len += 1;
-    form[len] = ("code", code.as_str());
-    len += 1;
-    form[len] = ("code_verifier", request.pkce_verifier.as_str());
-    len += 1;
-    form[len] = ("client_id", self.client_id.as_ref());
-    len += 1;
-    form[len] = ("redirect_uri", request.redirect_uri);
-    len += 1;
-    form[len] = ("device_id", device_id);
-    len += 1;
-    form[len] = ("state", request.state.as_str());
-    len += 1;
-    if let Some(ref svc) = self.service_token {
-      form[len] = ("service_token", svc.expose_secret());
-      len += 1;
-    }
-    if let Some(ip) = client_ip {
-      form[len] = ("ip", ip);
-      len += 1;
-    }
-
-    let body = exchange_token(
-      ProviderKind::VkId,
-      self
-        .client
-        .post(self.token_url.clone())
-        .header(reqwest::header::ACCEPT, "application/json")
-        .form(&form[..len]),
-    )
-    .await?;
-
-    let token = decode_token_response(&body, request.state.as_str())?;
+    let state = request.state.as_str();
+    let form = [
+      ("grant_type", Some("authorization_code")),
+      ("code", Some(code.as_str())),
+      ("code_verifier", Some(request.pkce_verifier.as_str())),
+      ("client_id", Some(self.client_id.as_ref())),
+      ("redirect_uri", Some(request.redirect_uri)),
+      ("device_id", Some(device_id)),
+      ("state", Some(state)),
+      (
+        "service_token",
+        self.service_token.as_ref().map(ExposeSecret::expose_secret),
+      ),
+      ("ip", client_ip),
+    ];
+    let (tokens, user_id) = self.request_tokens(&form, state).await?;
+    let user_id = user_id.ok_or(RathError::InvalidProviderResponse)?;
     let identity = fetch_user_info(
       ProviderKind::VkId,
       self
@@ -181,23 +163,11 @@ impl VkIdProvider {
         .header(reqwest::header::ACCEPT, "application/json")
         .form(&[
           ("client_id", self.client_id.as_ref()),
-          ("access_token", token.access_token.as_ref()),
+          ("access_token", tokens.access_token.expose_secret()),
         ]),
-      |body| parse_user_info(token.user_id, token.user_id.to_string(), body),
+      |body| parse_user_info(user_id, user_id.to_string(), body),
     )
     .await?;
-    let tokens = TokenSet {
-      access_token: cow_to_secret(token.access_token),
-      token_type: token
-        .token_type
-        .map_or_else(|| "Bearer".to_owned(), Cow::into_owned),
-      expires_in: token.expires_in.map(Duration::from_secs),
-      refresh_token: token.refresh_token.map(cow_to_secret),
-      refresh_token_expires_in: None,
-      id_token: token.id_token.map(cow_to_secret),
-      scopes: split_scopes(token.scope.as_deref()),
-    };
-
     Ok(ExchangeResult { identity, tokens })
   }
 
@@ -210,53 +180,54 @@ impl VkIdProvider {
     if !is_valid_access_token(refresh_token) {
       return Err(RathError::InvalidFlow);
     }
-    if let Some(state) = request.state
-      && !is_valid_vkid_state(state.as_str())
-    {
-      return Err(RathError::InvalidFlow);
-    }
-    let client_ip = validate_client_ip(request.client_ip)?;
+    let generated;
+    let state = if let Some(state) = request.state {
+      if !is_valid_vkid_state(state.as_str()) {
+        return Err(RathError::InvalidFlow);
+      }
+      state.as_str()
+    } else {
+      generated = CsrfState::generate();
+      generated.as_str()
+    };
 
-    let scope_owned = request
+    let scope = request
       .scopes
       .map(|scopes| join_scopes(scopes.iter().copied()));
-    let mut form = [("", ""); 7];
-    let mut len = 0_usize;
-    form[len] = ("grant_type", "refresh_token");
-    len += 1;
-    form[len] = ("refresh_token", refresh_token);
-    len += 1;
-    form[len] = ("client_id", self.client_id.as_ref());
-    len += 1;
-    form[len] = ("device_id", device_id);
-    len += 1;
-    if let Some(state) = request.state {
-      form[len] = ("state", state.as_str());
-      len += 1;
-    }
-    if let Some(ip) = client_ip {
-      form[len] = ("ip", ip);
-      len += 1;
-    }
-    if let Some(ref scope) = scope_owned
-      && !scope.is_empty()
-    {
-      form[len] = ("scope", scope.as_str());
-      len += 1;
-    }
+    let form = [
+      ("grant_type", Some("refresh_token")),
+      ("refresh_token", Some(refresh_token)),
+      ("client_id", Some(self.client_id.as_ref())),
+      ("device_id", Some(device_id)),
+      ("state", Some(state)),
+      (
+        "service_token",
+        self.service_token.as_ref().map(ExposeSecret::expose_secret),
+      ),
+      ("ip", validate_client_ip(request.client_ip)?),
+      ("scope", scope.as_deref().filter(|s| !s.is_empty())),
+    ];
+    let (tokens, _) = self.request_tokens(&form, state).await?;
+    Ok(tokens)
+  }
 
+  async fn request_tokens(
+    &self,
+    form: &[(&str, Option<&str>)],
+    state: &str,
+  ) -> Result<(TokenSet, Option<u64>), RathError> {
     let body = exchange_token(
       ProviderKind::VkId,
       self
         .client
         .post(self.token_url.clone())
         .header(reqwest::header::ACCEPT, "application/json")
-        .form(&form[..len]),
+        .form(form),
     )
     .await?;
 
-    let token = decode_refresh_response(&body, request.state.map(crate::CsrfState::as_str))?;
-    Ok(TokenSet {
+    let token = decode_token_response(&body, state)?;
+    let tokens = TokenSet {
       access_token: cow_to_secret(token.access_token),
       token_type: token
         .token_type
@@ -266,37 +237,29 @@ impl VkIdProvider {
       refresh_token_expires_in: None,
       id_token: token.id_token.map(cow_to_secret),
       scopes: split_scopes(token.scope.as_deref()),
-    })
+    };
+    Ok((tokens, token.user_id))
   }
 
   pub(crate) async fn revoke_token(&self, access_token: &SecretString) -> Result<(), RathError> {
-    let body = self
-      .post_token_action(&self.revoke_url, access_token)
-      .await?;
-    if body.is_empty() {
-      return Ok(());
-    }
-    parse_action_response(&body)
+    self.post_token_action(&self.revoke_url, access_token).await
   }
 
   pub(crate) async fn logout(&self, access_token: &SecretString) -> Result<(), RathError> {
-    let body = self
-      .post_token_action(&self.logout_url, access_token)
-      .await?;
-    parse_action_response(&body)
+    self.post_token_action(&self.logout_url, access_token).await
   }
 
   async fn post_token_action(
     &self,
     url: &Url,
     access_token: &SecretString,
-  ) -> Result<ResponseBody, RathError> {
+  ) -> Result<(), RathError> {
     let raw_token = access_token.expose_secret();
     if !is_valid_access_token(raw_token) {
       return Err(RathError::InvalidFlow);
     }
 
-    exchange_token(
+    let body = exchange_token(
       ProviderKind::VkId,
       self
         .client
@@ -307,7 +270,8 @@ impl VkIdProvider {
           ("access_token", raw_token),
         ]),
     )
-    .await
+    .await?;
+    parse_action_response(&body)
   }
 }
 
@@ -322,7 +286,7 @@ fn validate_client_ip(client_ip: Option<&str>) -> Result<Option<&str>, RathError
   client_ip
     .map(|raw| {
       let trimmed = raw.trim();
-      if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+      if trimmed.parse::<IpAddr>().is_err() {
         return Err(RathError::InvalidFlow);
       }
       Ok(trimmed)
@@ -371,30 +335,11 @@ struct VkIdTokenResponse<'a> {
   error: Option<serde::de::IgnoredAny>,
   #[serde(borrow)]
   access_token: Cow<'a, str>,
-  #[serde(borrow)]
+  #[serde(default, borrow)]
   state: Cow<'a, str>,
   #[serde(default, borrow)]
   token_type: Option<Cow<'a, str>>,
-  user_id: u64,
-  #[serde(default)]
-  expires_in: Option<u64>,
-  #[serde(default, borrow)]
-  refresh_token: Option<Cow<'a, str>>,
-  #[serde(default, borrow)]
-  id_token: Option<Cow<'a, str>>,
-  #[serde(default, borrow)]
-  scope: Option<Cow<'a, str>>,
-}
-
-#[derive(Deserialize)]
-struct VkIdRefreshResponse<'a> {
-  error: Option<serde::de::IgnoredAny>,
-  #[serde(borrow)]
-  access_token: Cow<'a, str>,
-  #[serde(default, borrow)]
-  state: Option<Cow<'a, str>>,
-  #[serde(default, borrow)]
-  token_type: Option<Cow<'a, str>>,
+  user_id: Option<u64>,
   #[serde(default)]
   expires_in: Option<u64>,
   #[serde(default, borrow)]
@@ -417,49 +362,20 @@ fn decode_token_response<'a>(
     return Err(RathError::InvalidProviderResponse);
   };
 
+  if token.error.is_some()
+    || !is_valid_access_token(&token.access_token)
+    || token
+      .token_type
+      .as_deref()
+      .is_some_and(|tt| !tt.eq_ignore_ascii_case("Bearer"))
+    || token.user_id == Some(0)
+  {
+    return Err(RathError::InvalidProviderResponse);
+  }
+  validate_refresh_token(&mut token.refresh_token)?;
   if token.state.as_ref() != expected_state {
     return Err(RathError::InvalidFlow);
   }
-  if token.error.is_some()
-    || !is_valid_access_token(&token.access_token)
-    || token
-      .token_type
-      .as_deref()
-      .is_some_and(|tt| !tt.eq_ignore_ascii_case("Bearer"))
-    || token.user_id == 0
-  {
-    return Err(RathError::InvalidProviderResponse);
-  }
-  validate_refresh_token(&mut token.refresh_token)?;
-  Ok(token)
-}
-
-fn decode_refresh_response<'a>(
-  encoded: &'a [u8],
-  expected_state: Option<&str>,
-) -> Result<VkIdRefreshResponse<'a>, RathError> {
-  let Ok(mut token) = serde_json::from_slice::<VkIdRefreshResponse<'a>>(encoded) else {
-    if let Some(error) = decode_oauth_200_error(ProviderKind::VkId, encoded) {
-      return Err(error);
-    }
-    return Err(RathError::InvalidProviderResponse);
-  };
-
-  if let Some(expected) = expected_state
-    && token.state.as_deref() != Some(expected)
-  {
-    return Err(RathError::InvalidFlow);
-  }
-  if token.error.is_some()
-    || !is_valid_access_token(&token.access_token)
-    || token
-      .token_type
-      .as_deref()
-      .is_some_and(|tt| !tt.eq_ignore_ascii_case("Bearer"))
-  {
-    return Err(RathError::InvalidProviderResponse);
-  }
-  validate_refresh_token(&mut token.refresh_token)?;
   Ok(token)
 }
 
@@ -513,6 +429,13 @@ struct VkIdUserInfoEnvelope<'a> {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum VkIdVerified<'a> {
+  Flag(bool),
+  Text(#[serde(borrow)] Cow<'a, str>),
+}
+
+#[derive(Deserialize)]
 struct VkIdUser<'a> {
   #[serde(default, borrow)]
   user_id: Option<VkIdUserId<'a>>,
@@ -521,8 +444,8 @@ struct VkIdUser<'a> {
   avatar: Option<String>,
   email: Option<String>,
   phone: Option<String>,
-  #[serde(default)]
-  verified: Option<bool>,
+  #[serde(default, borrow)]
+  verified: Option<VkIdVerified<'a>>,
 }
 
 fn parse_user_info(
@@ -570,7 +493,15 @@ fn parse_user_info(
     email_verified: None,
     phone: trim_non_empty(user.phone),
     phone_verified: None,
-    verified: user.verified,
+    verified: match user.verified {
+      Some(VkIdVerified::Flag(value)) => Some(value),
+      Some(VkIdVerified::Text(text)) => Some(
+        text
+          .parse()
+          .map_err(|_| RathError::InvalidProviderResponse)?,
+      ),
+      None => None,
+    },
   })
 }
 
