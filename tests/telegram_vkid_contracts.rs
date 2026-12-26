@@ -418,17 +418,15 @@ mod telegram_contracts {
     let state = CsrfState::generate();
     let pkce = PkcePair::generate();
     let nonce = Nonce::generate();
+    let start = AuthorizationStart::telegram();
+    let req = AuthorizationRequest::new(&start, "https://app.example/cb", &state, pkce.challenge());
+    assert_eq!(auth.authorization_url(req), Err(RathError::InvalidFlow));
+    let req = req.with_nonce(&nonce);
     let custom_url = auth
       .authorization_url(
-        AuthorizationRequest::new(
-          &AuthorizationStart::telegram(),
-          "https://app.example/cb",
-          &state,
-          pkce.challenge(),
-        )
-        .with_nonce(&nonce)
-        .with_scopes(&["openid", "ton:wallet"])
-        .with_extra_params(&[("lang", "en")]),
+        req
+          .with_scopes(&["openid", "ton:wallet"])
+          .with_extra_params(&[("lang", "en")]),
       )
       .expect("custom auth url");
     let custom_q: HashMap<_, _> = custom_url.query_pairs().into_owned().collect();
@@ -438,31 +436,29 @@ mod telegram_contracts {
     );
     assert_eq!(custom_q.get("lang").map(String::as_str), Some("en"));
 
-    assert_eq!(
-      auth
-        .authorization_url(AuthorizationRequest::new(
-          &AuthorizationStart::telegram(),
-          "https://app.example/cb",
-          &state,
-          pkce.challenge(),
-        ))
-        .err(),
-      Some(RathError::InvalidFlow)
+    for scopes in [&[][..], &["phone"][..], &["not-openid"][..]] {
+      assert_eq!(
+        auth.authorization_url(req.with_scopes(scopes)),
+        Err(RathError::InvalidFlow)
+      );
+    }
+    let eddsa = telegram_rath_with_static_jwks(&[TelegramSigningAlg::EdDsa]);
+    assert_eq!(eddsa.authorization_url(req), Err(RathError::InvalidFlow));
+    let url = eddsa
+      .authorization_url(req.with_scopes(&["openid"]))
+      .expect("EdDSA login");
+    assert!(
+      url
+        .query_pairs()
+        .any(|(key, value)| key == "scope" && value == "openid")
     );
-
-    let no_scope_url = auth
-      .authorization_url(
-        AuthorizationRequest::new(
-          &AuthorizationStart::telegram(),
-          "https://app.example/cb",
-          &state,
-          pkce.challenge(),
-        )
-        .with_nonce(&nonce)
-        .with_scopes(&[]),
-      )
-      .expect("empty scopes omit param");
-    assert!(!no_scope_url.query_pairs().any(|(k, _)| k == "scope"));
+    for alg in [TelegramSigningAlg::Rs256, TelegramSigningAlg::Es256] {
+      assert!(
+        telegram_rath_with_static_jwks(&[alg])
+          .authorization_url(req)
+          .is_ok()
+      );
+    }
   }
 
   fn assert_telegram_token_request(requests: &[super::CapturedRequest], expected_verifier: &str) {

@@ -13,7 +13,7 @@ Async OAuth 2.0 and OIDC login client for Rust (`Rust + OAuth`).
 
 | Provider | Feature / Config | Protocol & Highlights |
 | --- | --- | --- |
-| **Telegram Login** | `telegram` (`oidc`) / `TelegramConfig` | OIDC (`RS256`, `ES256`, `EdDSA`), single-flight JWKS caching (`Arc<DecodingKey>`, `ETag`/`304`, LKG fallback), Bot API numeric `id`, `phone_number`, direct `verify_telegram_id_token` for JS/mobile SDKs |
+| **Telegram Login** | `telegram` (`oidc`) / `TelegramConfig` | OIDC (`RS256`, `ES256`, `EdDSA`), single-flight JWKS caching (`Arc<DecodingKey>`, `ETag`/`304`, LKG fallback), Bot API numeric `id`, `phone_number`, direct `verify_telegram_id_token` for integrations that return the server-issued nonce |
 | **Yandex ID** | `yandex` / `YandexConfig` | OAuth 2.0 (`oauth.yandex.ru` / `oauth.yandex.com`), confidential & public PKCE-only modes, optional `Authorization: Basic`, configurable `scopes` & `optional_scopes`, `default_email`/`default_phone`, validated avatar URLs, `refresh_token`, `revoke_token` |
 | **VK ID** | `vkid` / `VkIdConfig` | OAuth 2.1 PKCE (`id.vk.ru`) with branded sub-providers (`VkId`, `OkRu`, `MailRu`), strict form-body transport, confidential `service_token` + `client_ip`, `lang_id`/`scheme`/`prompt`, `email`/`phone`/`verified`, `refresh_token`, `revoke_token`, `logout_vkid` |
 | **GitHub** | `github` / `GithubConfig` | OAuth Apps & GitHub Apps (`Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2022-11-28`), PKCE `S256` (optional opt-out for legacy GHES), `with_enterprise_base_url`, primary verified email resolution via `/user/emails`, `403` rate-limit detection, rotating `refresh_token` |

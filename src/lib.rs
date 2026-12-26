@@ -345,7 +345,8 @@ impl Rath {
       .await
   }
 
-  /// Verifies a Telegram OIDC ID token directly (for `telegram-login.js` and native SDK integrations).
+  /// Verifies a Telegram OIDC ID token directly when the integration supports
+  /// a server-generated nonce. Tokens without that nonce are rejected.
   ///
   /// # Errors
   /// Returns [`RathError::ProviderNotFound`] if Telegram is not enabled,

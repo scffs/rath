@@ -1227,6 +1227,38 @@ mod github_contracts {
   }
 
   #[test]
+  fn github_email_lookup_requires_permission_on_oauth_app_redirects() {
+    let config = GithubConfig::new("gh-id", "gh-secret").with_fetch_primary_email(true);
+    let oauth = Rath::builder()
+      .github(config.clone())
+      .build()
+      .expect("OAuth app");
+    let start = AuthorizationStart::github();
+    for scopes in [None, Some(&[][..]), Some(&["read:user"][..])] {
+      assert_eq!(
+        oauth
+          .start_authorization_with(&start, REDIRECT_URI, scopes, &[])
+          .err(),
+        Some(RathError::InvalidFlow)
+      );
+    }
+    for scopes in [&["user"][..], &["read:user", "user:email"][..]] {
+      let flow = oauth
+        .start_authorization_with(&start, REDIRECT_URI, Some(scopes), &[])
+        .expect("email access");
+      assert_eq!(query_map(&flow.url)["scope"], scopes.join(" "));
+    }
+    let app = Rath::builder()
+      .github(config.without_scopes())
+      .build()
+      .expect("GitHub app");
+    let flow = app
+      .start_authorization(&start, REDIRECT_URI)
+      .expect("app permissions");
+    assert!(!query_map(&flow.url).contains_key("scope"));
+  }
+
+  #[test]
   fn github_authorization_url_scope_overrides_and_options() {
     let default_auth = Rath::builder()
       .github(GithubConfig::new("gh-id", "gh-secret"))

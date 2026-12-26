@@ -99,6 +99,18 @@ impl GithubProvider {
       None => self.default_scope.as_deref(),
     };
 
+    // GitHub Apps use installation permissions and omit OAuth scopes.
+    if self.fetch_primary_email
+      && self.default_scope.is_some()
+      && scope.is_none_or(|value| {
+        !value
+          .split_ascii_whitespace()
+          .any(|s| matches!(s, "user:email" | "user"))
+      })
+    {
+      return Err(RathError::InvalidFlow);
+    }
+
     let mut fixed = [("", ""); 3];
     let mut fixed_len = 0;
     if let Some(allow) = allow_signup {
