@@ -732,6 +732,23 @@ async fn cache_directives_apply_to_refresh_and_outages() {
 }
 
 #[tokio::test]
+async fn concurrent_waiters_each_revalidate_after_no_store_replaces_a_cached_document() {
+  let (addr, requests, server) = spawn_raw_jwks_server(vec![
+    keys_response("Cache-Control: max-age=0"),
+    keys_response("Cache-Control: no-store"),
+    keys_response("Cache-Control: max-age=60"),
+  ])
+  .await;
+  let resolver = http_resolver(addr, Arc::new(ManualClock::new(Instant::now())));
+  resolver.resolve("k").await.expect("initial key");
+  let (first, second) = tokio::join!(resolver.resolve("k"), resolver.resolve("k"));
+  first.expect("validated");
+  second.expect("validated independently");
+  assert_eq!(requests.lock().expect("requests").len(), 3);
+  server.await.expect("server");
+}
+
+#[tokio::test]
 async fn revalidation_preserves_cache_restrictions_until_replaced() {
   let (addr, _, server) = spawn_raw_jwks_server(vec![
     keys_response("Cache-Control: no-cache"),
