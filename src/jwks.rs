@@ -3,7 +3,7 @@
 
 use std::{
   borrow::Cow,
-  collections::HashMap,
+  collections::{HashMap, VecDeque},
   sync::Arc,
   time::{Duration, Instant},
 };
@@ -13,7 +13,7 @@ use jsonwebtoken::{Algorithm, DecodingKey};
 use reqwest::{Client, StatusCode, header};
 use serde::Deserialize;
 use serde_json::value::RawValue;
-use tokio::sync::Mutex;
+use tokio::{sync::Mutex, time};
 use tracing::warn;
 use url::Url;
 
@@ -29,6 +29,7 @@ const DEFAULT_JWKS_TTL: Duration = Duration::from_hours(1);
 const MAX_JWKS_TTL: Duration = Duration::from_hours(24);
 const LAST_KNOWN_GOOD_TTL: Duration = Duration::from_hours(24);
 const JWKS_REFRESH_BACKOFF: Duration = Duration::from_secs(5);
+const MAX_CACHED_MISSES: usize = 16;
 const MAX_CACHED_MISS_BYTES: usize = 256;
 const P256_UNCOMPRESSED_POINT_BYTES: usize = 65;
 const ED25519_PUBLIC_KEY_BYTES: usize = 32;
@@ -98,6 +99,12 @@ pub enum JwksCachePolicy {
 /// Injectable JWKS transport boundary used by OIDC providers.
 #[async_trait]
 pub trait JwksFetcher: Send + Sync {
+  /// Limits time waiting for a refresh and fetching the document, including a retry.
+  /// Returning a duration requires a Tokio timer. By default the transport owns its timeouts.
+  fn refresh_timeout(&self) -> Option<Duration> {
+    None
+  }
+
   /// Fetches the JWKS document, optionally sending `If-None-Match` with `etag`.
   /// Custom transports must bound the wait because concurrent refreshes share this request.
   async fn fetch(&self, etag: Option<String>) -> Result<JwksFetch, JwksFetchError>;
@@ -150,6 +157,7 @@ impl HttpJwksFetcher {
       request = request.header(header::IF_NONE_MATCH, etag);
     }
 
+    let started = time::Instant::now();
     let response = request.send().await.map_err(|error| {
       warn!(
         timeout = error.is_timeout(),
@@ -168,9 +176,15 @@ impl HttpJwksFetcher {
       .headers()
       .get(header::AGE)
       .and_then(|value| value.to_str().ok())
-      .and_then(|value| value.trim().parse::<u64>().ok())
-      .map(Duration::from_secs)
+      .and_then(|value| value.split(',').next())
+      .and_then(|value| match value.trim().parse::<u64>() {
+        Ok(age) => Some(age),
+        Err(error) if matches!(error.kind(), std::num::IntErrorKind::PosOverflow) => Some(u64::MAX),
+        Err(_) => None,
+      })
       .unwrap_or_default();
+    // Age is expressed in whole seconds. Time in transit also consumes freshness.
+    let response_age = || Duration::from_secs(age.saturating_add(started.elapsed().as_secs()));
     let etag = response
       .headers()
       .get(header::ETAG)
@@ -178,7 +192,11 @@ impl HttpJwksFetcher {
       .map(ToOwned::to_owned);
 
     if status == StatusCode::NOT_MODIFIED {
-      return Ok((JwksFetch::NotModified { max_age, etag }, age, policy));
+      return Ok((
+        JwksFetch::NotModified { max_age, etag },
+        response_age(),
+        policy,
+      ));
     }
 
     if status != StatusCode::OK {
@@ -206,7 +224,7 @@ impl HttpJwksFetcher {
         max_age,
         etag,
       },
-      age,
+      response_age(),
       policy,
     ))
   }
@@ -214,6 +232,10 @@ impl HttpJwksFetcher {
 
 #[async_trait]
 impl JwksFetcher for HttpJwksFetcher {
+  fn refresh_timeout(&self) -> Option<Duration> {
+    Some(PROVIDER_REQUEST_TIMEOUT)
+  }
+
   async fn fetch(&self, etag: Option<String>) -> Result<JwksFetch, JwksFetchError> {
     self
       .fetch_with_age(etag)
@@ -245,8 +267,8 @@ impl JwksFetcher for HttpJwksFetcher {
 /// Caching, single-flight JWKS resolver supporting `ETag` revalidation, failure backoff,
 /// algorithm-pinned key lookup, and bounded last-known-good key fallback.
 ///
-/// One absent key ID of up to 256 bytes is remembered for at most five seconds
-/// while the document remains fresh. A different ID can trigger an immediate refresh.
+/// Remembers up to 16 missing IDs of at most 256 bytes each for at most five
+/// seconds while the document stays fresh. A new ID can trigger an immediate refresh.
 pub struct JwksResolver {
   fetcher: Arc<dyn JwksFetcher>,
   clock: Arc<dyn MonotonicClock>,
@@ -328,8 +350,15 @@ impl JwksResolver {
 
     // Only refreshes serialize behind the network call; valid cached keys do
     // not wait for an unrelated key ID to be fetched.
-    let _refresh = self.refresh.lock().await;
-    let cache = self.cache.lock().await;
+    let timeout = self.fetcher.refresh_timeout();
+    let deadline = timeout.and_then(|limit| time::Instant::now().checked_add(limit));
+    let _refresh = match deadline {
+      Some(end) => time::timeout_at(end, self.refresh.lock())
+        .await
+        .map_err(|_| RathError::ProviderUnavailable)?,
+      None => self.refresh.lock().await,
+    };
+    let mut cache = self.cache.lock().await;
     let checked_at = clock_now();
 
     if let Some(result) = cache.fresh_lookup(key_id, expected_algorithm, checked_at) {
@@ -338,9 +367,7 @@ impl JwksResolver {
 
     // A waiter may resume after the response it was waiting on has expired.
     let can_share = cache.generation != generation
-      && cache
-        .stale_until
-        .is_some_and(|deadline| checked_at <= deadline);
+      && (cache.is_fresh(checked_at) || cache.stale_until.is_some_and(|until| checked_at <= until));
     if can_share
       || cache
         .refresh_retry_after
@@ -350,7 +377,7 @@ impl JwksResolver {
     }
 
     // Revalidation-only responses can otherwise queue one full request per waiter.
-    if checked_at.saturating_duration_since(started_at) >= PROVIDER_REQUEST_TIMEOUT {
+    if timeout.is_some_and(|limit| checked_at.saturating_duration_since(started_at) >= limit) {
       return Err(RathError::ProviderUnavailable);
     }
 
@@ -358,7 +385,13 @@ impl JwksResolver {
     let ttl = cache.ttl;
     drop(cache);
 
-    let fetch = self.refresh_document(etag, ttl).await;
+    let refresh = self.refresh_document(etag, ttl);
+    let fetch = match deadline {
+      Some(end) => time::timeout_at(end, refresh)
+        .await
+        .unwrap_or(Err(JwksFetchError::Unavailable)),
+      None => refresh.await,
+    };
     let mut cache = self.cache.lock().await;
     cache.apply_fetch(key_id, expected_algorithm, fetch, clock_now())
   }
@@ -432,27 +465,43 @@ struct JwksCache {
   generation: u64,
   ttl: Duration,
   policy: JwksCachePolicy,
-  last_miss: Option<(Box<str>, Instant)>,
+  misses: VecDeque<(Box<str>, Instant)>,
 }
 
 impl JwksCache {
+  fn is_fresh(&self, now: Instant) -> bool {
+    self.fresh_until.is_some_and(|until| now < until)
+  }
+
   fn fresh_lookup(
     &self,
     key_id: &str,
     expected_algorithm: Option<Algorithm>,
     now: Instant,
   ) -> Option<Result<Arc<DecodingKey>, RathError>> {
-    if self
-      .fresh_until
-      .is_none_or(|fresh_until| now >= fresh_until)
-    {
+    if !self.is_fresh(now) {
       return None;
     }
 
     self.lookup_key(key_id, expected_algorithm).or_else(|| {
-      let (missing, retry_at) = self.last_miss.as_ref()?;
-      (missing.as_ref() == key_id && now < *retry_at).then_some(Err(RathError::InvalidIdentity))
+      self
+        .misses
+        .iter()
+        .any(|(missing, retry_at)| missing.as_ref() == key_id && now < *retry_at)
+        .then_some(Err(RathError::InvalidIdentity))
     })
+  }
+
+  fn remember_miss(&mut self, key_id: &str, now: Instant) {
+    if key_id.len() > MAX_CACHED_MISS_BYTES {
+      return;
+    }
+    if self.misses.len() == MAX_CACHED_MISSES {
+      self.misses.pop_front();
+    }
+    self
+      .misses
+      .push_back((key_id.into(), now + JWKS_REFRESH_BACKOFF));
   }
 
   fn lookup_key(
@@ -490,7 +539,7 @@ impl JwksCache {
   }
 
   fn result_after_shared_refresh(
-    &self,
+    &mut self,
     key_id: &str,
     expected_algorithm: Option<Algorithm>,
     now: Instant,
@@ -508,7 +557,10 @@ impl JwksCache {
       Some(error) => Err(error.clone()),
       None => self
         .lookup_key(key_id, expected_algorithm)
-        .unwrap_or(Err(RathError::InvalidIdentity)),
+        .unwrap_or_else(|| {
+          self.remember_miss(key_id, now);
+          Err(RathError::InvalidIdentity)
+        }),
     }
   }
 
@@ -533,6 +585,10 @@ impl JwksCache {
     };
 
     if let Some((parsed, etag)) = response.replacement {
+      self.misses.retain(|(id, _)| {
+        !parsed.valid_keys.contains_key(id.as_ref())
+          && !parsed.rejected_keys.contains_key(id.as_ref())
+      });
       self.keys = parsed.valid_keys;
       self.rejected_keys = parsed.rejected_keys;
       self.etag = etag;
@@ -541,18 +597,16 @@ impl JwksCache {
 
     self.ttl = response.ttl;
     self.policy = response.policy.unwrap_or(self.policy);
-    let found = self.lookup_key(key_id, expected_algorithm);
     if self.policy == JwksCachePolicy::NoStore {
-      // Each waiter needs its own request when reuse is forbidden.
+      let found = self.lookup_key(key_id, expected_algorithm);
       *self = Self::default();
-    } else {
-      self.record_refresh_success(now, response.fresh_for, response.fallback);
-      // Remember at most one short, absent ID. A different ID can still
-      // trigger an immediate rotation, even in the same clock tick.
-      self.last_miss = (found.is_none() && key_id.len() <= MAX_CACHED_MISS_BYTES)
-        .then(|| (key_id.into(), now + JWKS_REFRESH_BACKOFF));
+      return found.unwrap_or(Err(RathError::InvalidIdentity));
     }
-    found.unwrap_or(Err(RathError::InvalidIdentity))
+    if !self.is_fresh(now) {
+      self.misses.clear();
+    }
+    self.record_refresh_success(now, response.fresh_for, response.fallback);
+    self.result_after_shared_refresh(key_id, expected_algorithm, now)
   }
 
   fn record_refresh_success(&mut self, now: Instant, fresh_for: Duration, fallback: Duration) {
@@ -594,9 +648,10 @@ fn cache_control(headers: &header::HeaderMap) -> (Option<Duration>, Option<JwksC
       let (name, value) = directive.split_once('=').unwrap_or((directive, ""));
       let name = name.trim();
       if name.eq_ignore_ascii_case("max-age") {
-        if let Ok(seconds) = value.trim().trim_matches('"').parse::<u64>() {
-          max_age = Some(seconds.min(max_age.unwrap_or(u64::MAX)));
-        }
+        let Ok(seconds) = value.trim().trim_matches('"').parse::<u64>() else {
+          return (None, Some(JwksCachePolicy::NoStore));
+        };
+        max_age = Some(seconds.min(max_age.unwrap_or(u64::MAX)));
       } else if name.eq_ignore_ascii_case("no-store") {
         policy = JwksCachePolicy::NoStore;
       } else if name.eq_ignore_ascii_case("no-cache") {
@@ -628,38 +683,45 @@ struct RawJwkSet<'a> {
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum MaybeStr<'a> {
-  Str(#[serde(borrow)] Cow<'a, str>),
-  Other(serde::de::IgnoredAny),
+struct RawJwkKid {
+  kid: String,
 }
 
+// Serde only borrows a Cow directly annotated with borrow. Keep the
+// annotation on the string inside optional fields and key_ops arrays.
 #[derive(Deserialize)]
-struct RawJwkKid<'a> {
-  #[serde(default, borrow)]
-  kid: Option<MaybeStr<'a>>,
+struct JwkText<'a>(#[serde(borrow)] Cow<'a, str>);
+
+impl std::ops::Deref for JwkText<'_> {
+  type Target = str;
+
+  fn deref(&self) -> &str {
+    &self.0
+  }
 }
 
 #[derive(Deserialize)]
 struct RawJwk<'a> {
+  #[serde(default)]
+  kid: String,
   #[serde(default, borrow)]
-  kty: Option<Cow<'a, str>>,
+  kty: Option<JwkText<'a>>,
   #[serde(default, borrow)]
-  alg: Option<Cow<'a, str>>,
+  alg: Option<JwkText<'a>>,
   #[serde(default, rename = "use", borrow)]
-  public_key_use: Option<Cow<'a, str>>,
+  public_key_use: Option<JwkText<'a>>,
   #[serde(default, borrow)]
-  key_ops: Option<Vec<Cow<'a, str>>>,
+  key_ops: Option<Vec<JwkText<'a>>>,
   #[serde(default, borrow)]
-  crv: Option<Cow<'a, str>>,
+  crv: Option<JwkText<'a>>,
   #[serde(default, borrow)]
-  n: Option<Cow<'a, str>>,
+  n: Option<JwkText<'a>>,
   #[serde(default, borrow)]
-  e: Option<Cow<'a, str>>,
+  e: Option<JwkText<'a>>,
   #[serde(default, borrow)]
-  x: Option<Cow<'a, str>>,
+  x: Option<JwkText<'a>>,
   #[serde(default, borrow)]
-  y: Option<Cow<'a, str>>,
+  y: Option<JwkText<'a>>,
 }
 
 struct ParsedJwks {
@@ -675,26 +737,29 @@ fn parse_jwks(encoded_jwks: &[u8]) -> Result<ParsedJwks, RathError> {
     );
     RathError::InvalidProviderResponse
   })?;
-  let mut valid_keys: HashMap<String, CachedKey> = HashMap::with_capacity(jwks.keys.len());
-  let mut rejected_keys: HashMap<String, RathError> = HashMap::new();
+  // The number of array entries can far exceed the number of usable keys.
+  let mut valid_keys = HashMap::with_capacity(jwks.keys.len().min(16));
+  let mut rejected_keys = HashMap::new();
 
   for raw_jwk in jwks.keys {
-    let Ok(header) = serde_json::from_str::<RawJwkKid<'_>>(raw_jwk.get()) else {
-      continue;
-    };
-    let Some(MaybeStr::Str(key_id)) = header.kid else {
-      continue;
+    let mut parsed = serde_json::from_str::<RawJwk<'_>>(raw_jwk.get()).ok();
+    let key_id = if let Some(jwk) = &mut parsed {
+      std::mem::take(&mut jwk.kid)
+    } else {
+      // Only malformed entries need a second pass to attribute the failure.
+      let Ok(header) = serde_json::from_str::<RawJwkKid>(raw_jwk.get()) else {
+        continue;
+      };
+      header.kid
     };
     if key_id.is_empty() {
       continue;
     }
-
-    if valid_keys.contains_key(key_id.as_ref()) || rejected_keys.contains_key(key_id.as_ref()) {
+    if valid_keys.contains_key(&key_id) || rejected_keys.contains_key(&key_id) {
       return Err(RathError::InvalidProviderResponse);
     }
 
-    let key_id = key_id.into_owned();
-    let Ok(jwk) = serde_json::from_str::<RawJwk<'_>>(raw_jwk.get()) else {
+    let Some(jwk) = parsed else {
       rejected_keys.insert(key_id, RathError::InvalidProviderResponse);
       continue;
     };
@@ -727,7 +792,7 @@ fn parse_jwks(encoded_jwks: &[u8]) -> Result<ParsedJwks, RathError> {
 fn jwk_allowed_algorithm(jwk: &RawJwk<'_>) -> Option<Algorithm> {
   let use_matches = matches!(jwk.public_key_use.as_deref(), None | Some("sig"));
   let operations_match = jwk.key_ops.as_ref().is_none_or(|operations| {
-    !operations.is_empty() && operations.iter().all(|operation| operation == "verify")
+    !operations.is_empty() && operations.iter().all(|operation| operation.0 == "verify")
   });
   if !use_matches || !operations_match {
     return None;

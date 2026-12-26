@@ -666,6 +666,239 @@ fn http_resolver(addr: std::net::SocketAddr, clock: Arc<ManualClock>) -> JwksRes
 }
 
 #[tokio::test]
+async fn alternating_missing_ids_do_not_replace_each_other_or_extend_their_deadlines() {
+  let clock = Arc::new(ManualClock::new(Instant::now()));
+  let fetcher = Arc::new(ScriptedFetcher::new(
+    [vec!["old"], vec!["old"], vec!["a", "new"]]
+      .into_iter()
+      .map(|keys| {
+        Ok(JwksFetch::Modified {
+          encoded: jwks_bytes(&keys),
+          max_age: Some(Duration::from_secs(60)),
+          etag: None,
+        })
+      })
+      .collect(),
+  ));
+  let resolver = JwksResolver::with_clock(fetcher.clone(), clock.clone());
+  for key in ["a", "b", "a", "b", "a"] {
+    assert_eq!(
+      resolver.resolve(key).await.err(),
+      Some(RathError::InvalidIdentity)
+    );
+    clock.advance(Duration::from_secs(1));
+  }
+  assert_eq!(fetcher.call_count(), 2);
+  resolver.resolve("a").await.expect("first miss has expired");
+  resolver.resolve("new").await.expect("refreshed key");
+  assert_eq!(fetcher.call_count(), 3);
+}
+
+#[tokio::test]
+async fn a_full_miss_cache_evicts_old_entries_without_hiding_rotation() {
+  let mut replies = vec![Ok(JwksFetch::Modified {
+    encoded: jwks_bytes(&["stable"]),
+    max_age: None,
+    etag: Some("initial".into()),
+  })];
+  replies.extend((1..17).map(|_| {
+    Ok(JwksFetch::NotModified {
+      max_age: None,
+      etag: None,
+    })
+  }));
+  replies.push(Ok(JwksFetch::Modified {
+    encoded: jwks_bytes(&["key-0", "key-16"]),
+    max_age: None,
+    etag: None,
+  }));
+  let fetcher = Arc::new(ScriptedFetcher::new(replies));
+  let resolver = JwksResolver::new(fetcher.clone());
+  for i in 0..17 {
+    assert_eq!(
+      resolver.resolve(&format!("key-{i}")).await.err(),
+      Some(RathError::InvalidIdentity)
+    );
+  }
+  assert_eq!(
+    resolver.resolve("key-1").await.err(),
+    Some(RathError::InvalidIdentity)
+  );
+  resolver
+    .resolve("key-0")
+    .await
+    .expect("oldest entry can rotate");
+  resolver
+    .resolve("key-16")
+    .await
+    .expect("new document wins over the previous miss");
+  assert_eq!(fetcher.call_count(), 18);
+}
+
+#[test]
+fn a_reappearing_key_clears_its_old_miss_without_requiring_a_timer() {
+  let fetcher = Arc::new(ScriptedFetcher::new(
+    [vec!["old"], vec!["a", "b"], vec!["c"], vec!["a"]]
+      .into_iter()
+      .map(|keys| {
+        Ok(JwksFetch::Modified {
+          encoded: jwks_bytes(&keys),
+          max_age: None,
+          etag: None,
+        })
+      })
+      .collect(),
+  ));
+  let resolver = JwksResolver::new(fetcher);
+  let runtime = tokio::runtime::Builder::new_current_thread()
+    .build()
+    .expect("runtime");
+  runtime.block_on(async {
+    assert_eq!(
+      resolver.resolve("a").await.err(),
+      Some(RathError::InvalidIdentity)
+    );
+    for id in ["b", "a", "c", "a"] {
+      resolver.resolve(id).await.expect("observed rotation");
+    }
+  });
+}
+
+#[tokio::test]
+async fn must_revalidate_shares_a_fresh_response_with_waiting_misses() {
+  let (addr, requests, server) = spawn_raw_jwks_server(vec![keys_response(
+    "Cache-Control: must-revalidate, max-age=60",
+  )])
+  .await;
+  let resolver = http_resolver(addr, Arc::new(ManualClock::new(Instant::now())));
+  let (first, second, third) =
+    tokio::join!(biased; resolver.resolve("k"),resolver.resolve("b"),resolver.resolve("c"));
+  first.expect("key from a shared fresh response");
+  for result in [second, third, resolver.resolve("b").await] {
+    assert_eq!(result.err(), Some(RathError::InvalidIdentity));
+  }
+  assert_eq!(requests.lock().expect("requests").len(), 1);
+  server.await.expect("server");
+}
+
+#[tokio::test]
+async fn invalid_freshness_or_an_expired_age_cannot_make_a_key_fresh() {
+  for age in ["86461, 0", "18446744073709551616"] {
+    let (addr, _, server) = spawn_raw_jwks_server(vec![keys_response(&format!(
+      "Cache-Control: max-age=60\r\nAge: {age}"
+    ))])
+    .await;
+    let resolver = http_resolver(addr, Arc::new(ManualClock::new(Instant::now())));
+    assert_eq!(
+      resolver.resolve("k").await.err(),
+      Some(RathError::InvalidProviderResponse)
+    );
+    server.await.expect("server");
+  }
+  let (addr, _, server) = spawn_raw_jwks_server(vec![keys_response(
+    "Cache-Control: max-age=60\r\nAge: unknown",
+  )])
+  .await;
+  let resolver = http_resolver(addr, Arc::new(ManualClock::new(Instant::now())));
+  resolver
+    .resolve("k")
+    .await
+    .expect("ignore a non-numeric Age");
+  server.await.expect("server");
+
+  let (addr, _, server) = spawn_raw_jwks_server(vec![
+    keys_response("Cache-Control: max-age=bad, must-revalidate"),
+    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+  ])
+  .await;
+  let resolver = http_resolver(addr, Arc::new(ManualClock::new(Instant::now())));
+  resolver.resolve("k").await.expect("initial key");
+  assert_eq!(
+    resolver.resolve("k").await.err(),
+    Some(RathError::ProviderUnavailable)
+  );
+  server.await.expect("server");
+}
+
+#[tokio::test]
+async fn slow_download_consumes_the_remaining_fallback_window() {
+  let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+  let resolver = http_resolver(
+    listener.local_addr().expect("address"),
+    Arc::new(ManualClock::new(Instant::now())),
+  );
+  let pending = tokio::spawn(async move { resolver.resolve("k").await });
+  let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+    .await
+    .expect("request")
+    .expect("connection");
+  let _ = socket.read(&mut [0; 1024]).await.expect("request headers");
+  let response = keys_response("Cache-Control: max-age=60\r\nAge: 86459");
+  let split = response.len() - 1;
+  socket.write_all(&response[..split]).await.expect("headers");
+  tokio::time::pause();
+  tokio::time::advance(Duration::from_secs(2)).await;
+  tokio::time::resume();
+  socket.write_all(&response[split..]).await.expect("body");
+  assert_eq!(
+    pending.await.expect("task").err(),
+    Some(RathError::InvalidProviderResponse)
+  );
+}
+
+#[tokio::test]
+async fn a_second_http_request_uses_the_remaining_refresh_time() {
+  let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+  let resolver = http_resolver(
+    listener.local_addr().expect("address"),
+    Arc::new(ManualClock::new(Instant::now())),
+  );
+  let pending = tokio::spawn(async move {
+    resolver.resolve("k").await.expect("initial key");
+    resolver.resolve("replacement").await
+  });
+  for (reply, delay) in [
+    (keys_response("Cache-Control: max-age=60"), 0),
+    (
+      b"HTTP/1.1 304 Not Modified\r\nETag: \"changed\"\r\nConnection: close\r\n\r\n".to_vec(),
+      8,
+    ),
+    (keys_response("Cache-Control: max-age=60"), 8),
+  ] {
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+      .await
+      .expect("request")
+      .expect("connection");
+    let _ = socket.read(&mut [0; 1024]).await.expect("request headers");
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(delay)).await;
+    tokio::time::resume();
+    let _ = socket.write_all(&reply).await;
+  }
+  assert_eq!(
+    pending.await.expect("task").err(),
+    Some(RathError::ProviderUnavailable)
+  );
+}
+
+#[tokio::test]
+async fn paused_refresh_owner_does_not_block_waiters_indefinitely() {
+  let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+  let resolver = http_resolver(
+    listener.local_addr().expect("address"),
+    Arc::new(ManualClock::new(Instant::now())),
+  );
+  let mut held = std::pin::pin!(resolver.resolve("first"));
+  let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+  assert!(held.as_mut().poll(&mut context).is_pending());
+  tokio::time::pause();
+  let result = tokio::time::timeout(Duration::from_secs(20), resolver.resolve("second"))
+    .await
+    .expect("wait must be bounded");
+  assert_eq!(result.err(), Some(RathError::ProviderUnavailable));
+}
+
+#[tokio::test]
 async fn response_age_consumes_the_last_known_good_window() {
   let (addr, _, server) = spawn_raw_jwks_server(vec![
     keys_response("Cache-Control: max-age=60\r\nAge: 86459"),
