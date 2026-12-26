@@ -12,8 +12,8 @@ use crate::{
   error::{ConfigError, RathError},
   http::{
     AuthUrlParams, build_authorization_url, build_basic_auth_header, decode_oauth_200_error,
-    exchange_token, is_valid_access_token, parse_endpoint, split_scopes, trim_owned_non_empty,
-    validate_client_id, validate_secret,
+    exchange_token, full_name, is_valid_access_token, parse_endpoint, profile_avatar, split_scopes,
+    trim_non_empty, validate_client_id, validate_refresh_token, validate_secret,
   },
   jwks::{HttpJwksFetcher, JwksResolver},
   pkce::Nonce,
@@ -168,7 +168,7 @@ impl TelegramProvider {
     let CallbackCode::Telegram { code } = request.callback else {
       return Err(RathError::InvalidFlow);
     };
-    if code.is_empty() {
+    if code.trim().is_empty() {
       return Err(RathError::InvalidFlow);
     }
     let nonce = request.nonce.ok_or(RathError::InvalidFlow)?;
@@ -249,12 +249,12 @@ impl TelegramProvider {
       nonce.as_str(),
       require_nonce,
     )?;
-    let name = trim_owned_non_empty(claims.name);
-    let given_name = trim_owned_non_empty(claims.given_name);
-    let family_name = trim_owned_non_empty(claims.family_name);
-    let username = trim_owned_non_empty(claims.preferred_username);
-    let avatar_url = trim_owned_non_empty(claims.picture);
-    let display_name = resolve_display_name(name, given_name, family_name, username.as_deref());
+    let username = trim_non_empty(claims.preferred_username);
+    let avatar_url = profile_avatar(claims.picture);
+    let display_name = trim_non_empty(claims.name)
+      .or_else(|| full_name(claims.given_name, claims.family_name))
+      .or_else(|| username.clone())
+      .unwrap_or_else(|| "Telegram user".to_owned());
 
     Ok(VerifiedIdentity {
       provider: ProviderKind::Telegram,
@@ -265,7 +265,7 @@ impl TelegramProvider {
       avatar_url,
       email: None,
       email_verified: None,
-      phone: trim_owned_non_empty(claims.phone_number),
+      phone: trim_non_empty(claims.phone_number),
       phone_verified: claims.phone_number_verified,
       verified: None,
     })
@@ -294,29 +294,6 @@ fn cow_to_secret(value: Cow<'_, str>) -> SecretString {
   }
 }
 
-fn resolve_display_name(
-  name: Option<String>,
-  given_name: Option<String>,
-  family_name: Option<String>,
-  username: Option<&str>,
-) -> String {
-  if let Some(full_name) = name {
-    return full_name;
-  }
-
-  match (given_name, family_name) {
-    (Some(mut first), Some(last)) => {
-      first.reserve(1 + last.len());
-      first.push(' ');
-      first.push_str(&last);
-      first
-    }
-    (Some(first), None) => first,
-    (None, Some(last)) => last,
-    (None, None) => username.map_or_else(|| "Telegram user".to_owned(), ToOwned::to_owned),
-  }
-}
-
 const fn jwt_error_category(kind: &ErrorKind) -> &'static str {
   match kind {
     ErrorKind::InvalidSignature => "invalid_signature",
@@ -328,6 +305,7 @@ const fn jwt_error_category(kind: &ErrorKind) -> &'static str {
 
 #[derive(Deserialize)]
 struct TelegramTokenResponse<'a> {
+  error: Option<serde::de::IgnoredAny>,
   #[serde(borrow)]
   access_token: Cow<'a, str>,
   #[serde(borrow)]
@@ -343,7 +321,7 @@ struct TelegramTokenResponse<'a> {
 }
 
 fn decode_token_response(encoded: &[u8]) -> Result<TelegramTokenResponse<'_>, RathError> {
-  let Ok(token) = serde_json::from_slice::<TelegramTokenResponse<'_>>(encoded) else {
+  let Ok(mut token) = serde_json::from_slice::<TelegramTokenResponse<'_>>(encoded) else {
     if let Some(error) = decode_oauth_200_error(ProviderKind::Telegram, encoded) {
       return Err(error);
     }
@@ -351,13 +329,15 @@ fn decode_token_response(encoded: &[u8]) -> Result<TelegramTokenResponse<'_>, Ra
     return Err(RathError::InvalidProviderResponse);
   };
 
-  if !is_valid_access_token(&token.access_token)
+  if token.error.is_some()
+    || !is_valid_access_token(&token.access_token)
     || token.id_token.is_empty()
     || !token.token_type.eq_ignore_ascii_case("Bearer")
   {
     return Err(RathError::InvalidProviderResponse);
   }
 
+  validate_refresh_token(&mut token.refresh_token)?;
   Ok(token)
 }
 

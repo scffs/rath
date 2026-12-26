@@ -318,6 +318,39 @@ fn callback_rejects_ambiguous_responses() {
 }
 
 #[test]
+fn vkid_only_requires_a_valid_device_for_successful_callbacks() {
+  let state = CsrfState::new("0123456789abcdef0123456789abcdef").expect("state");
+  let params = [("state", state.as_str()), ("code", "c")];
+  let too_long = "x".repeat(1025);
+  for id in [
+    None,
+    Some(""),
+    Some("   "),
+    Some("a\nb"),
+    Some(too_long.as_str()),
+  ] {
+    let query = params
+      .into_iter()
+      .chain(id.map(|value| ("device_id", value)));
+    assert_eq!(
+      parse_callback_with_state(ProviderKind::VkId, query, &state),
+      Err(RathError::InvalidFlow)
+    );
+  }
+  let longest = "x".repeat(1024);
+  let query = params.into_iter().chain([("device_id", longest.as_str())]);
+  assert!(parse_callback_with_state(ProviderKind::VkId, query, &state).is_ok());
+  assert!(matches!(
+    parse_callback_with_state(
+      ProviderKind::VkId,
+      [("state", state.as_str()), ("error", "access_denied")],
+      &state
+    ),
+    Err(RathError::UserDenied { .. })
+  ));
+}
+
+#[test]
 fn authorization_flow_token_set_and_identity_redact_secrets() {
   let flow = AuthorizationFlow {
     url: Url::parse("https://oauth.example/authorize?state=super-secret-state-token&nonce=super-secret-nonce-token").expect("url"),
@@ -386,6 +419,8 @@ fn oauth_error_codes_round_trip_every_variant() {
     "application_suspended",
     "basic_auth_required",
     "malformed_authorization",
+    "Basic auth required",
+    "Malformed Authorization header",
     "vendor_custom_error",
   ] {
     let code = OAuthErrorCode::from_wire(wire);

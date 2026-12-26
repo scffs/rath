@@ -20,11 +20,11 @@ Async OAuth 2.0 and OIDC login client for Rust (`Rust + OAuth`).
 
 ## Feature flags
 
-All four providers and `reqwest-rustls` are enabled by default. Disable defaults to compile only what you need (for example, a GitHub-only app avoids compiling `jsonwebtoken`, `tokio`, and `aws-lc-rs`):
+The quick start uses the default features, which enable all four providers and `reqwest-rustls`. To build for GitHub alone, disable defaults and pick a TLS backend for HTTPS (`reqwest-rustls` or `reqwest-native-tls`). This example omits the OIDC dependency `jsonwebtoken`.
 
 ```toml
 [dependencies]
-rath = { git = "https://github.com/scffs/rath", branch = "main", default-features = false, features = ["github", "reqwest-rustls"] }
+rath = { git = "https://github.com/scffs/rath", tag = "v0.1.1", default-features = false, features = ["github", "reqwest-rustls"] }
 ```
 
 | Feature | Enables |
@@ -76,7 +76,7 @@ fn start_login(auth: &Rath) -> Result<AuthorizationFlow, rath::RathError> {
 }
 ```
 
-Telegram redirects require `openid`. With only `EdDSA` enabled, set `.with_scopes(["openid"])`. For GitHub OAuth Apps, include `user:email` or `user` when requesting the primary email. Use `.without_scopes()` for GitHub Apps with the corresponding account permission.
+Telegram redirects require `openid`. With only `EdDSA` enabled, set `.with_scopes(["openid"])`. For GitHub OAuth Apps, include `user:email` or `user` when requesting the primary email. For GitHub Apps, grant the account permission and use `.without_scopes()` or `.with_scopes(["offline_access"])`. If a user grants fewer OAuth scopes and omits email access, login succeeds with no verified email and Rath skips `/user/emails`.
 
 Use `RathBuilder::http_client(reqwest::Client)` to reuse an application HTTP client pool across direct providers. Disable redirects and set a request timeout on the supplied client. Use `Rath::authorization_url(AuthorizationRequest { .. })` when managing `CsrfState`, `PkcePair`, and `Nonce` explicitly.
 
@@ -120,7 +120,17 @@ If `exchange` returns `AuthorizationRestartRequired`, the provider issued tokens
 
 Only `email_verified == Some(true)` indicates explicit verification. Yandex ID returns a contact address without a verification flag, so Rath leaves `email_verified` as `None`.
 
-Yandex token revocation requires a confidential client and a token issued for a `device_id`. Rath accepts the explicit `{"status":"ok"}` response as confirmation.
+### 3. Refresh tokens and end sessions
+
+- **VK ID** requires the callback `device_id` for exchange and refresh. Save it alongside the refresh token. `logout_vkid` expects `{"response":1}` to confirm logout.
+- **Yandex ID** reports the same lifetime for both tokens when it issues a refresh token. Required scopes take precedence over configured optional scopes. Revocation needs a confidential client and a token issued for a `device_id`.
+- **GitHub** rotates refresh tokens. Store the new token and omit `RefreshTokenRequest::with_scopes`. Requesting a scope change returns `UnsupportedOperation` before the token is sent.
+
+## JWKS caching
+
+Reuse the same `Rath` client across logins. Its resolver accounts for `Age` and respects `no-store`, `no-cache`, and `must-revalidate`. During an outage, eligible cached keys remain usable for up to 24 hours after expiry. Time already spent stale upstream counts toward that limit.
+
+A missing `kid` triggers a refresh. While the document stays fresh, the resolver remembers the last missing ID (up to 256 bytes) for up to five seconds. A new key published under that same ID may take that long to appear. A different ID can trigger an immediate lookup.
 
 ## Security & performance highlights
 

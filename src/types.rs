@@ -428,6 +428,17 @@ impl fmt::Debug for AuthorizationFlow {
   }
 }
 
+pub(crate) fn validate_vkid_device_id(device_id: Option<&str>) -> Result<&str, RathError> {
+  const MAX_DEVICE_ID_BYTES: usize = 1024;
+  device_id
+    .filter(|value| {
+      value.len() <= MAX_DEVICE_ID_BYTES
+        && !value.trim().is_empty()
+        && !value.chars().any(char::is_control)
+    })
+    .ok_or(RathError::InvalidFlow)
+}
+
 /// Authorization code and provider-specific callback parameters returned by the upstream redirect.
 ///
 /// Sensitive fields (`code`, `device_id`) are redacted from `Debug` output.
@@ -531,7 +542,8 @@ impl CallbackOutcome {
 ///
 /// # Errors
 /// Returns [`RathError::InvalidFlow`] for repeated callback fields, conflicting
-/// `code` and `error`, or a success response without a code and valid state.
+/// `code` and `error`, a success response without a code and valid state,
+/// or a successful VK ID redirect without a valid device ID.
 pub fn parse_callback<I, K, V>(
   provider: ProviderKind,
   params: I,
@@ -628,9 +640,7 @@ where
     ProviderKind::Yandex => CallbackCode::Yandex { code },
     ProviderKind::VkId => CallbackCode::VkId {
       code,
-      device_id: device_id
-        .filter(|v| !v.as_ref().is_empty())
-        .map(|v| v.as_ref().to_owned()),
+      device_id: Some(validate_vkid_device_id(device_id.as_ref().map(AsRef::as_ref))?.to_owned()),
     },
     ProviderKind::Github => CallbackCode::Github { code },
   };
@@ -703,7 +713,7 @@ pub struct TokenSet {
   pub expires_in: Option<Duration>,
   /// Refresh token if issued by the provider.
   pub refresh_token: Option<SecretString>,
-  /// Refresh token lifetime if reported by the provider (for example GitHub Apps).
+  /// Refresh token lifetime, if known. Yandex uses the access token lifetime.
   pub refresh_token_expires_in: Option<Duration>,
   /// Raw OIDC ID token if issued by the provider (for example Telegram or VK ID).
   pub id_token: Option<SecretString>,
@@ -739,7 +749,7 @@ pub struct VerifiedIdentity {
   pub display_name: String,
   /// Optional login handle / username if supplied by the provider.
   pub username: Option<String>,
-  /// Validated profile avatar URL if supplied by the provider.
+  /// HTTPS profile avatar URL without embedded credentials, if available.
   pub avatar_url: Option<String>,
   /// User email address when granted and present.
   pub email: Option<String>,
@@ -815,6 +825,7 @@ impl<'a> RefreshTokenRequest<'a> {
   }
 
   /// Requests an explicit scope list during token refresh.
+  /// GitHub rejects nonempty scope lists with [`RathError::UnsupportedOperation`].
   #[must_use]
   pub const fn with_scopes(mut self, scopes: &'a [&'a str]) -> Self {
     self.scopes = Some(scopes);

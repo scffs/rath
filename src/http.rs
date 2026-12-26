@@ -4,7 +4,6 @@ use std::time::Duration;
 #[cfg(any(feature = "telegram", feature = "yandex"))]
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use reqwest::Response;
 #[cfg(any(feature = "telegram", feature = "yandex", feature = "github"))]
 use reqwest::header::HeaderValue;
 #[cfg(any(
@@ -13,8 +12,9 @@ use reqwest::header::HeaderValue;
   feature = "vkid",
   feature = "github"
 ))]
+use reqwest::{Client, RequestBuilder};
 use reqwest::{
-  Client, RequestBuilder, StatusCode,
+  Response, StatusCode,
   header::{self, HeaderMap},
 };
 #[cfg(any(
@@ -91,6 +91,17 @@ pub(crate) enum ResponseBody {
   Empty,
   Single(Bytes),
   Buffered(Vec<u8>),
+}
+
+#[cfg(feature = "oidc")]
+impl From<ResponseBody> for Vec<u8> {
+  fn from(body: ResponseBody) -> Self {
+    match body {
+      ResponseBody::Empty => Self::new(),
+      ResponseBody::Single(bytes) => bytes.into(),
+      ResponseBody::Buffered(vec) => vec,
+    }
+  }
 }
 
 impl Deref for ResponseBody {
@@ -191,6 +202,23 @@ pub(crate) fn build_basic_auth_header(
 ))]
 pub(crate) fn is_valid_access_token(token: &str) -> bool {
   !token.is_empty() && token.bytes().all(|byte| (0x21..=0x7E).contains(&byte))
+}
+
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
+pub(crate) fn validate_refresh_token<T: AsRef<str>>(
+  token: &mut Option<T>,
+) -> Result<(), RathError> {
+  match token.as_ref().map(AsRef::as_ref) {
+    Some("") => *token = None,
+    Some(value) if !is_valid_access_token(value) => return Err(RathError::InvalidProviderResponse),
+    _ => {}
+  }
+  Ok(())
 }
 
 #[cfg(any(
@@ -377,6 +405,24 @@ struct OAuthErrorPayload {
   feature = "vkid",
   feature = "github"
 ))]
+impl OAuthErrorPayload {
+  fn code(&self, kind: ProviderKind) -> OAuthErrorCode {
+    match (kind, self.error.as_str()) {
+      (ProviderKind::Yandex, "Basic auth required") => OAuthErrorCode::BasicAuthRequired,
+      (ProviderKind::Yandex, "Malformed Authorization header") => {
+        OAuthErrorCode::MalformedAuthorization
+      }
+      (_, other) => OAuthErrorCode::from_wire(other),
+    }
+  }
+}
+
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
 pub(crate) fn classify_oauth_error(
   code: &OAuthErrorCode,
   description: Option<String>,
@@ -436,7 +482,7 @@ pub(crate) fn decode_oauth_200_error(kind: ProviderKind, encoded: &[u8]) -> Opti
   if payload.error.is_empty() {
     return None;
   }
-  let code = OAuthErrorCode::from_wire(&payload.error);
+  let code = payload.code(kind);
   warn!(
     provider = kind.as_str(),
     oauth_error = code.as_str(),
@@ -449,15 +495,11 @@ pub(crate) fn decode_oauth_200_error(kind: ProviderKind, encoded: &[u8]) -> Opti
   ))
 }
 
-#[cfg(any(
-  feature = "telegram",
-  feature = "yandex",
-  feature = "vkid",
-  feature = "github"
-))]
-fn is_unavailable(status: StatusCode, headers: &HeaderMap) -> bool {
-  status == StatusCode::TOO_MANY_REQUESTS
-    || status.is_server_error()
+pub(crate) fn is_unavailable(status: StatusCode, headers: &HeaderMap) -> bool {
+  matches!(
+    status,
+    StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+  ) || status.is_server_error()
     || (status == StatusCode::FORBIDDEN
       && (headers.contains_key(header::RETRY_AFTER)
         || headers
@@ -472,11 +514,11 @@ fn is_unavailable(status: StatusCode, headers: &HeaderMap) -> bool {
   feature = "vkid",
   feature = "github"
 ))]
-fn map_error_status(status: StatusCode, encoded: &[u8]) -> RathError {
+fn map_error_status(kind: ProviderKind, status: StatusCode, encoded: &[u8]) -> RathError {
   if let Ok(payload) = serde_json::from_slice::<OAuthErrorPayload>(encoded)
     && !payload.error.is_empty()
   {
-    let code = OAuthErrorCode::from_wire(&payload.error);
+    let code = payload.code(kind);
     return classify_oauth_error(&code, payload.error_description, Some(status.as_u16()));
   }
 
@@ -530,9 +572,13 @@ pub(crate) async fn exchange_token(
         error.rath_error()
       })?;
 
-    return Err(map_error_status(status, &body));
+    return Err(map_error_status(kind, status, &body));
   }
 
+  // An accepted (202) or partial response cannot confirm token issuance or revocation.
+  if !matches!(status, StatusCode::OK | StatusCode::NO_CONTENT) {
+    return Err(RathError::InvalidProviderResponse);
+  }
   read_response_body(response, TOKEN_RESPONSE_MAX_BYTES)
     .await
     .map_err(|error| {
@@ -552,17 +598,28 @@ pub(crate) async fn fetch_user_info<T>(
   request: RequestBuilder,
   parse: impl FnOnce(&[u8]) -> Result<T, RathError>,
 ) -> Result<T, RathError> {
-  fetch_user_info_bytes(kind, request)
+  let response = user_info_response(kind, request)
     .await
-    .and_then(|body| parse(&body))
-    .map_err(RathError::after_code_exchange)
+    .map_err(RathError::after_code_exchange)?;
+  let body = read_response_body(response, USER_INFO_RESPONSE_MAX_BYTES)
+    .await
+    .map_err(|error| {
+      warn!(
+        provider = kind.as_str(),
+        category = error.category(),
+        timeout = error.is_timeout(),
+        "Provider user info response body could not be read"
+      );
+      error.rath_error().after_code_exchange()
+    })?;
+  parse(&body).map_err(RathError::after_code_exchange)
 }
 
 #[cfg(any(feature = "yandex", feature = "vkid", feature = "github"))]
-async fn fetch_user_info_bytes(
+pub(crate) async fn user_info_response(
   kind: ProviderKind,
   request: RequestBuilder,
-) -> Result<ResponseBody, RathError> {
+) -> Result<Response, RathError> {
   let provider_name = kind.as_str();
   let response = request.send().await.map_err(|error| {
     warn!(
@@ -597,7 +654,7 @@ async fn fetch_user_info_bytes(
     if let Ok(payload) = serde_json::from_slice::<OAuthErrorPayload>(&body)
       && !payload.error.is_empty()
     {
-      let code = OAuthErrorCode::from_wire(&payload.error);
+      let code = payload.code(kind);
       return Err(classify_oauth_error(
         &code,
         payload.error_description,
@@ -618,17 +675,10 @@ async fn fetch_user_info_bytes(
     );
   }
 
-  read_response_body(response, USER_INFO_RESPONSE_MAX_BYTES)
-    .await
-    .map_err(|error| {
-      warn!(
-        provider = provider_name,
-        category = error.category(),
-        timeout = error.is_timeout(),
-        "Provider user info response body could not be read"
-      );
-      error.rath_error()
-    })
+  if status != StatusCode::OK {
+    return Err(RathError::InvalidProviderResponse);
+  }
+  Ok(response)
 }
 
 #[cfg(feature = "github")]
@@ -743,40 +793,58 @@ pub(crate) fn append_response_chunk(
   feature = "vkid",
   feature = "github"
 ))]
-pub(crate) fn split_scopes(scope: Option<&str>) -> Vec<String> {
+pub(crate) fn scope_names(scope: &str) -> impl Iterator<Item = &str> {
   scope
-    .map(|raw| {
-      raw
-        .split(|ch: char| ch.is_ascii_whitespace() || ch == ',')
-        .filter(|part| !part.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
+    .split(|ch: char| ch.is_ascii_whitespace() || ch == ',')
+    .filter(|part| !part.is_empty())
+}
+
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
+pub(crate) fn split_scopes(scope: Option<&str>) -> Vec<String> {
+  scope_names(scope.unwrap_or_default())
+    .map(ToOwned::to_owned)
+    .collect()
+}
+
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
+pub(crate) fn trim_non_empty(value: Option<String>) -> Option<String> {
+  let mut text = value?;
+  text.truncate(text.trim_end().len());
+  let prefix = text.len() - text.trim_start().len();
+  text.drain(..prefix);
+  (!text.is_empty()).then_some(text)
+}
+
+#[cfg(any(feature = "telegram", feature = "vkid", feature = "github"))]
+pub(crate) fn profile_avatar(value: Option<String>) -> Option<String> {
+  trim_non_empty(value).filter(|text| {
+    Url::parse(text).is_ok_and(|url| {
+      url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
     })
-    .unwrap_or_default()
-}
-
-#[cfg(any(feature = "yandex", feature = "vkid", feature = "github"))]
-pub(crate) fn trim_non_empty(value: Option<&str>) -> Option<String> {
-  value.and_then(|text| {
-    let trimmed = text.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
   })
 }
 
-#[cfg(feature = "telegram")]
-pub(crate) fn trim_owned_non_empty(value: Option<String>) -> Option<String> {
-  value.and_then(|mut text| {
-    let trimmed_len = text.trim().len();
-    if trimmed_len == 0 {
-      return None;
+#[cfg(any(feature = "yandex", feature = "vkid", feature = "telegram"))]
+pub(crate) fn full_name(first: Option<String>, last: Option<String>) -> Option<String> {
+  match (trim_non_empty(first), trim_non_empty(last)) {
+    (Some(mut first), Some(last)) => {
+      first.reserve(last.len().saturating_add(1));
+      first.push(' ');
+      first.push_str(&last);
+      Some(first)
     }
-    if trimmed_len == text.len() {
-      return Some(text);
-    }
-    let trimmed = text.trim().to_owned();
-    text.clear();
-    Some(trimmed)
-  })
+    (first, last) => first.or(last),
+  }
 }
 
 #[cfg(all(
@@ -882,14 +950,14 @@ mod tests {
     assert!(is_unavailable(StatusCode::FORBIDDEN, &headers));
 
     assert_eq!(
-      map_error_status(StatusCode::BAD_REQUEST, b"not-json"),
+      map_error_status(ProviderKind::Github, StatusCode::BAD_REQUEST, b"not-json"),
       RathError::ProviderRejected {
         code: None,
         status: Some(400),
       }
     );
     assert_eq!(
-      map_error_status(StatusCode::MOVED_PERMANENTLY, b"{}"),
+      map_error_status(ProviderKind::Github, StatusCode::MOVED_PERMANENTLY, b"{}"),
       RathError::ProviderUnavailable
     );
     assert_eq!(

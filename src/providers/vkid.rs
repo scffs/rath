@@ -10,13 +10,14 @@ use crate::{
   config::VkIdConfig,
   error::RathError,
   http::{
-    AuthUrlParams, build_authorization_url, decode_oauth_200_error, exchange_token,
-    fetch_user_info, is_valid_access_token, parse_endpoint, split_scopes, trim_non_empty,
-    validate_client_id, validate_secret,
+    AuthUrlParams, ResponseBody, build_authorization_url, decode_oauth_200_error, exchange_token,
+    fetch_user_info, full_name, is_valid_access_token, parse_endpoint, profile_avatar,
+    split_scopes, trim_non_empty, validate_client_id, validate_refresh_token, validate_secret,
   },
   types::{
     AuthorizationRequest, AuthorizationStart, CallbackCode, ExchangeRequest, ExchangeResult,
     ProviderKind, RefreshTokenRequest, TokenSet, VerifiedIdentity, VkIdPrompt, VkIdScheme,
+    validate_vkid_device_id,
   },
 };
 
@@ -26,7 +27,6 @@ const USER_INFO_URL: &str = "https://id.vk.ru/oauth2/user_info";
 const REVOKE_URL: &str = "https://id.vk.ru/oauth2/revoke";
 const LOGOUT_URL: &str = "https://id.vk.ru/oauth2/logout";
 const VKID_MIN_STATE_LEN: usize = 32;
-const VKID_MAX_DEVICE_ID_LEN: usize = 1024;
 
 pub(crate) struct VkIdProvider {
   client: Client,
@@ -131,10 +131,10 @@ impl VkIdProvider {
     let CallbackCode::VkId { code, device_id } = request.callback else {
       return Err(RathError::InvalidFlow);
     };
-    if code.is_empty() || !is_valid_vkid_state(request.state.as_str()) {
+    if code.trim().is_empty() || !is_valid_vkid_state(request.state.as_str()) {
       return Err(RathError::InvalidFlow);
     }
-    let device_id = validate_device_id(device_id.as_deref())?;
+    let device_id = validate_vkid_device_id(device_id.as_deref())?;
     let client_ip = validate_client_ip(request.client_ip)?;
 
     let mut form = [("", ""); 9];
@@ -205,7 +205,7 @@ impl VkIdProvider {
     &self,
     request: RefreshTokenRequest<'_>,
   ) -> Result<TokenSet, RathError> {
-    let device_id = validate_device_id(request.device_id)?;
+    let device_id = validate_vkid_device_id(request.device_id)?;
     let refresh_token = request.refresh_token.expose_secret();
     if !is_valid_access_token(refresh_token) {
       return Err(RathError::InvalidFlow);
@@ -270,24 +270,33 @@ impl VkIdProvider {
   }
 
   pub(crate) async fn revoke_token(&self, access_token: &SecretString) -> Result<(), RathError> {
-    self.post_token_action(&self.revoke_url, access_token).await
+    let body = self
+      .post_token_action(&self.revoke_url, access_token)
+      .await?;
+    if body.is_empty() {
+      return Ok(());
+    }
+    parse_action_response(&body)
   }
 
   pub(crate) async fn logout(&self, access_token: &SecretString) -> Result<(), RathError> {
-    self.post_token_action(&self.logout_url, access_token).await
+    let body = self
+      .post_token_action(&self.logout_url, access_token)
+      .await?;
+    parse_action_response(&body)
   }
 
   async fn post_token_action(
     &self,
     url: &Url,
     access_token: &SecretString,
-  ) -> Result<(), RathError> {
+  ) -> Result<ResponseBody, RathError> {
     let raw_token = access_token.expose_secret();
     if !is_valid_access_token(raw_token) {
       return Err(RathError::InvalidFlow);
     }
 
-    let body = exchange_token(
+    exchange_token(
       ProviderKind::VkId,
       self
         .client
@@ -298,9 +307,7 @@ impl VkIdProvider {
           ("access_token", raw_token),
         ]),
     )
-    .await?;
-
-    parse_action_response(&body)
+    .await
   }
 }
 
@@ -309,12 +316,6 @@ fn is_valid_vkid_state(state: &str) -> bool {
     && state
       .bytes()
       .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-}
-
-fn validate_device_id(device_id: Option<&str>) -> Result<&str, RathError> {
-  device_id
-    .filter(|value| !value.is_empty() && value.len() <= VKID_MAX_DEVICE_ID_LEN)
-    .ok_or(RathError::InvalidFlow)
 }
 
 fn validate_client_ip(client_ip: Option<&str>) -> Result<Option<&str>, RathError> {
@@ -367,6 +368,7 @@ fn cow_to_secret(value: Cow<'_, str>) -> SecretString {
 
 #[derive(Deserialize)]
 struct VkIdTokenResponse<'a> {
+  error: Option<serde::de::IgnoredAny>,
   #[serde(borrow)]
   access_token: Cow<'a, str>,
   #[serde(borrow)]
@@ -386,6 +388,7 @@ struct VkIdTokenResponse<'a> {
 
 #[derive(Deserialize)]
 struct VkIdRefreshResponse<'a> {
+  error: Option<serde::de::IgnoredAny>,
   #[serde(borrow)]
   access_token: Cow<'a, str>,
   #[serde(default, borrow)]
@@ -406,7 +409,7 @@ fn decode_token_response<'a>(
   encoded: &'a [u8],
   expected_state: &str,
 ) -> Result<VkIdTokenResponse<'a>, RathError> {
-  let Ok(token) = serde_json::from_slice::<VkIdTokenResponse<'a>>(encoded) else {
+  let Ok(mut token) = serde_json::from_slice::<VkIdTokenResponse<'a>>(encoded) else {
     if let Some(error) = decode_oauth_200_error(ProviderKind::VkId, encoded) {
       return Err(error);
     }
@@ -417,7 +420,8 @@ fn decode_token_response<'a>(
   if token.state.as_ref() != expected_state {
     return Err(RathError::InvalidFlow);
   }
-  if !is_valid_access_token(&token.access_token)
+  if token.error.is_some()
+    || !is_valid_access_token(&token.access_token)
     || token
       .token_type
       .as_deref()
@@ -426,6 +430,7 @@ fn decode_token_response<'a>(
   {
     return Err(RathError::InvalidProviderResponse);
   }
+  validate_refresh_token(&mut token.refresh_token)?;
   Ok(token)
 }
 
@@ -433,7 +438,7 @@ fn decode_refresh_response<'a>(
   encoded: &'a [u8],
   expected_state: Option<&str>,
 ) -> Result<VkIdRefreshResponse<'a>, RathError> {
-  let Ok(token) = serde_json::from_slice::<VkIdRefreshResponse<'a>>(encoded) else {
+  let Ok(mut token) = serde_json::from_slice::<VkIdRefreshResponse<'a>>(encoded) else {
     if let Some(error) = decode_oauth_200_error(ProviderKind::VkId, encoded) {
       return Err(error);
     }
@@ -445,7 +450,8 @@ fn decode_refresh_response<'a>(
   {
     return Err(RathError::InvalidFlow);
   }
-  if !is_valid_access_token(&token.access_token)
+  if token.error.is_some()
+    || !is_valid_access_token(&token.access_token)
     || token
       .token_type
       .as_deref()
@@ -453,6 +459,7 @@ fn decode_refresh_response<'a>(
   {
     return Err(RathError::InvalidProviderResponse);
   }
+  validate_refresh_token(&mut token.refresh_token)?;
   Ok(token)
 }
 
@@ -465,10 +472,6 @@ struct VkIdActionResponse<'a> {
 }
 
 fn parse_action_response(encoded: &[u8]) -> Result<(), RathError> {
-  if encoded.is_empty() {
-    return Ok(());
-  }
-
   let Ok(action) = serde_json::from_slice::<VkIdActionResponse<'_>>(encoded) else {
     if let Some(err) = decode_oauth_200_error(ProviderKind::VkId, encoded) {
       return Err(err);
@@ -513,16 +516,11 @@ struct VkIdUserInfoEnvelope<'a> {
 struct VkIdUser<'a> {
   #[serde(default, borrow)]
   user_id: Option<VkIdUserId<'a>>,
-  #[serde(default, borrow)]
-  first_name: Option<Cow<'a, str>>,
-  #[serde(default, borrow)]
-  last_name: Option<Cow<'a, str>>,
-  #[serde(default, borrow)]
-  avatar: Option<Cow<'a, str>>,
-  #[serde(default, borrow)]
-  email: Option<Cow<'a, str>>,
-  #[serde(default, borrow)]
-  phone: Option<Cow<'a, str>>,
+  first_name: Option<String>,
+  last_name: Option<String>,
+  avatar: Option<String>,
+  email: Option<String>,
+  phone: Option<String>,
   #[serde(default)]
   verified: Option<bool>,
 }
@@ -558,28 +556,8 @@ fn parse_user_info(
     }
   }
 
-  let first = user
-    .first_name
-    .as_deref()
-    .map(str::trim)
-    .filter(|s| !s.is_empty());
-  let last = user
-    .last_name
-    .as_deref()
-    .map(str::trim)
-    .filter(|s| !s.is_empty());
-  let display_name = match (first, last) {
-    (Some(f), Some(l)) => {
-      let mut out = String::with_capacity(f.len() + 1 + l.len());
-      out.push_str(f);
-      out.push(' ');
-      out.push_str(l);
-      out
-    }
-    (Some(f), None) => f.to_owned(),
-    (None, Some(l)) => l.to_owned(),
-    (None, None) => "VK ID".to_owned(),
-  };
+  let display_name =
+    full_name(user.first_name, user.last_name).unwrap_or_else(|| "VK ID".to_owned());
 
   Ok(VerifiedIdentity {
     provider: ProviderKind::VkId,
@@ -587,10 +565,10 @@ fn parse_user_info(
     provider_numeric_id: Some(expected_user_id),
     display_name,
     username: None,
-    avatar_url: trim_non_empty(user.avatar.as_deref()),
-    email: trim_non_empty(user.email.as_deref()),
+    avatar_url: profile_avatar(user.avatar),
+    email: trim_non_empty(user.email),
     email_verified: None,
-    phone: trim_non_empty(user.phone.as_deref()),
+    phone: trim_non_empty(user.phone),
     phone_verified: None,
     verified: user.verified,
   })
