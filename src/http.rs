@@ -467,12 +467,15 @@ pub(crate) fn decode_oauth_200_error(kind: ProviderKind, encoded: &[u8]) -> Opti
   feature = "vkid",
   feature = "github"
 ))]
-pub(crate) fn is_rate_limited_403(headers: &HeaderMap) -> bool {
-  headers.contains_key(header::RETRY_AFTER)
-    || headers
-      .get("x-ratelimit-remaining")
-      .and_then(|value| value.to_str().ok())
-      .is_some_and(|value| value.trim() == "0")
+fn is_unavailable(status: StatusCode, headers: &HeaderMap) -> bool {
+  status == StatusCode::TOO_MANY_REQUESTS
+    || status.is_server_error()
+    || (status == StatusCode::FORBIDDEN
+      && (headers.contains_key(header::RETRY_AFTER)
+        || headers
+          .get("x-ratelimit-remaining")
+          .and_then(|value| value.to_str().ok())
+          .is_some_and(|value| value.trim() == "0")))
 }
 
 #[cfg(any(
@@ -481,18 +484,7 @@ pub(crate) fn is_rate_limited_403(headers: &HeaderMap) -> bool {
   feature = "vkid",
   feature = "github"
 ))]
-pub(crate) fn map_error_status(
-  status: StatusCode,
-  headers: &HeaderMap,
-  encoded: &[u8],
-) -> RathError {
-  if status == StatusCode::TOO_MANY_REQUESTS
-    || status.is_server_error()
-    || (status == StatusCode::FORBIDDEN && is_rate_limited_403(headers))
-  {
-    return RathError::ProviderUnavailable;
-  }
-
+fn map_error_status(status: StatusCode, encoded: &[u8]) -> RathError {
   if let Ok(payload) = serde_json::from_slice::<OAuthErrorPayload>(encoded)
     && !payload.error.is_empty()
   {
@@ -532,10 +524,12 @@ pub(crate) async fn exchange_token(
   })?;
 
   let status = response.status();
-  let headers = response.headers().clone();
   debug!(provider = provider_name, status = %status, "Provider token endpoint responded");
 
   if !status.is_success() {
+    if is_unavailable(status, response.headers()) {
+      return Err(RathError::ProviderUnavailable);
+    }
     let body = read_response_body(response, TOKEN_RESPONSE_MAX_BYTES)
       .await
       .map_err(|error| {
@@ -548,7 +542,7 @@ pub(crate) async fn exchange_token(
         error.rath_error()
       })?;
 
-    return Err(map_error_status(status, &headers, &body));
+    return Err(map_error_status(status, &body));
   }
 
   read_response_body(response, TOKEN_RESPONSE_MAX_BYTES)
@@ -581,12 +575,8 @@ pub(crate) async fn fetch_user_info_bytes(
   })?;
 
   let status = response.status();
-  let headers = response.headers().clone();
   if !status.is_success() {
-    if status == StatusCode::TOO_MANY_REQUESTS
-      || status.is_server_error()
-      || (status == StatusCode::FORBIDDEN && is_rate_limited_403(&headers))
-    {
+    if is_unavailable(status, response.headers()) {
       warn!(provider = provider_name, %status, "Provider user info endpoint unavailable or rate-limited");
       return Err(RathError::ProviderUnavailable);
     }
@@ -799,9 +789,8 @@ mod tests {
 
   use super::{
     AuthUrlParams, ResponseBody, ResponseBodyError, append_response_chunk, build_authorization_url,
-    classify_oauth_error, decode_oauth_200_error, exchange_token, is_rate_limited_403,
-    map_error_status, parse_endpoint, parse_proxy_url, read_response_body, validate_client_id,
-    validate_secret,
+    classify_oauth_error, decode_oauth_200_error, exchange_token, is_unavailable, map_error_status,
+    parse_endpoint, parse_proxy_url, read_response_body, validate_client_id, validate_secret,
   };
   use crate::{
     error::{ConfigError, OAuthErrorCode, RathError},
@@ -873,23 +862,19 @@ mod tests {
     );
 
     let mut headers = HeaderMap::new();
-    assert!(!is_rate_limited_403(&headers));
+    assert!(!is_unavailable(StatusCode::FORBIDDEN, &headers));
     headers.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
-    assert!(is_rate_limited_403(&headers));
+    assert!(is_unavailable(StatusCode::FORBIDDEN, &headers));
 
     assert_eq!(
-      map_error_status(StatusCode::FORBIDDEN, &headers, b"{}"),
-      RathError::ProviderUnavailable
-    );
-    assert_eq!(
-      map_error_status(StatusCode::BAD_REQUEST, &HeaderMap::new(), b"not-json"),
+      map_error_status(StatusCode::BAD_REQUEST, b"not-json"),
       RathError::ProviderRejected {
         code: None,
         status: Some(400),
       }
     );
     assert_eq!(
-      map_error_status(StatusCode::MOVED_PERMANENTLY, &HeaderMap::new(), b"{}"),
+      map_error_status(StatusCode::MOVED_PERMANENTLY, b"{}"),
       RathError::ProviderUnavailable
     );
     assert_eq!(

@@ -950,7 +950,8 @@ mod yandex_contracts {
       MockResponse::json(r#"{"error":"invalid_scope"}"#),
       MockResponse::status_json("400 Bad Request", r#"{"error":"invalid_grant"}"#),
       MockResponse::json(r#"{"error":"access_denied","error_description":"Nope"}"#),
-      MockResponse::status_json("503 Service Unavailable", r#"{"error":"server_error"}"#),
+      MockResponse::status_json("503 Service Unavailable", "x".repeat(70_000)),
+      MockResponse::status_json("429 Too Many Requests", "x".repeat(70_000)),
       MockResponse::json(r#"{"access_token":"bad\u0007token"}"#),
       MockResponse::json(r#"{"access_token":"tok","token_type":"Basic"}"#),
       MockResponse::json(r#"{"access_token":"tok","refresh_token":"bad\u0007ref"}"#),
@@ -1006,6 +1007,7 @@ mod yandex_contracts {
       RathError::UserDenied {
         description: Some("Nope".to_owned()),
       },
+      RathError::ProviderUnavailable,
       RathError::ProviderUnavailable,
       RathError::InvalidProviderResponse,
       RathError::InvalidProviderResponse,
@@ -1346,6 +1348,15 @@ mod github_contracts {
       Some("authorization_code")
     );
     assert_eq!(form.get("code").map(String::as_str), Some("gh-code-1"));
+    assert_eq!(form.get("client_id").map(String::as_str), Some("gh-client"));
+    assert_eq!(
+      form.get("client_secret").map(String::as_str),
+      Some("gh-secret")
+    );
+    assert_eq!(
+      form.get("redirect_uri").map(String::as_str),
+      Some(REDIRECT_URI)
+    );
     assert_eq!(
       form.get("code_verifier").map(String::as_str),
       Some(pkce.verifier().as_str())
