@@ -606,32 +606,22 @@ pub(crate) async fn exchange_token(
 pub(crate) async fn fetch_user_info<T>(
   kind: ProviderKind,
   request: RequestBuilder,
-  parse: impl FnOnce(&[u8]) -> Result<T, RathError>,
+  parse: impl FnOnce(&[u8], &HeaderMap) -> Result<T, RathError>,
 ) -> Result<T, RathError> {
-  let response = user_info_response(kind, request)
+  let (headers, body) = user_info_response(kind, request, USER_INFO_RESPONSE_MAX_BYTES)
     .await
     .map_err(RathError::after_code_exchange)?;
-  let body = read_response_body(response, USER_INFO_RESPONSE_MAX_BYTES)
-    .await
-    .map_err(|error| {
-      warn!(
-        provider = kind.as_str(),
-        category = error.category(),
-        timeout = error.is_timeout(),
-        "Provider user info response body could not be read"
-      );
-      error.rath_error().after_code_exchange()
-    })?;
-  parse(&body).map_err(RathError::after_code_exchange)
+  parse(&body, &headers).map_err(RathError::after_code_exchange)
 }
 
 #[cfg(any(feature = "yandex", feature = "vkid", feature = "github"))]
 pub(crate) async fn user_info_response(
   kind: ProviderKind,
   request: RequestBuilder,
-) -> Result<Response, RathError> {
+  max_bytes: usize,
+) -> Result<(HeaderMap, ResponseBody), RathError> {
   let provider_name = kind.as_str();
-  let response = request.send().await.map_err(|error| {
+  let mut response = request.send().await.map_err(|error| {
     warn!(
       provider = provider_name,
       timeout = error.is_timeout(),
@@ -642,54 +632,62 @@ pub(crate) async fn user_info_response(
   })?;
 
   let status = response.status();
-  if !status.is_success() {
-    if is_unavailable(status, response.headers()) {
-      warn!(provider = provider_name, %status, "Provider user info endpoint unavailable or rate-limited");
-      return Err(RathError::ProviderUnavailable);
-    }
-
-    let body = read_response_body(response, USER_INFO_RESPONSE_MAX_BYTES)
-      .await
-      .unwrap_or(ResponseBody::Empty);
-
-    #[cfg(feature = "github")]
-    if kind == ProviderKind::Github
-      && status == StatusCode::FORBIDDEN
-      && serde_json::from_slice::<GithubApiError>(&body)
-        .is_ok_and(|error| error.message.contains("secondary rate limit"))
-    {
-      return Err(RathError::ProviderUnavailable);
-    }
-
-    if let Ok(payload) = serde_json::from_slice::<OAuthErrorPayload>(&body)
-      && !payload.error.is_empty()
-    {
-      let code = payload.code(kind);
-      return Err(classify_oauth_error(
-        kind,
-        &code,
-        payload.error_description,
-        Some(status.as_u16()),
-      ));
-    }
-
-    warn!(provider = provider_name, %status, "Provider user info endpoint returned an error");
-    return Err(
-      if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-        RathError::ProviderRejected {
-          code: None,
-          status: Some(status.as_u16()),
-        }
-      } else {
-        RathError::InvalidProviderResponse
-      },
-    );
+  if is_unavailable(status, response.headers()) {
+    warn!(provider = provider_name, %status, "Provider user info endpoint unavailable or rate-limited");
+    return Err(RathError::ProviderUnavailable);
   }
-
-  if status != StatusCode::OK {
+  if status.is_success() && status != StatusCode::OK {
     return Err(RathError::InvalidProviderResponse);
   }
-  Ok(response)
+
+  let headers = std::mem::take(response.headers_mut());
+  let body = read_response_body(response, max_bytes)
+    .await
+    .map_err(|error| {
+      warn!(
+        provider = provider_name,
+        category = error.category(),
+        timeout = error.is_timeout(),
+        "Provider user info response body could not be read"
+      );
+      error.rath_error()
+    })?;
+  if status == StatusCode::OK {
+    return Ok((headers, body));
+  }
+
+  #[cfg(feature = "github")]
+  if kind == ProviderKind::Github
+    && status == StatusCode::FORBIDDEN
+    && serde_json::from_slice::<GithubApiError>(&body)
+      .is_ok_and(|error| error.message.contains("secondary rate limit"))
+  {
+    return Err(RathError::ProviderUnavailable);
+  }
+
+  if let Ok(payload) = serde_json::from_slice::<OAuthErrorPayload>(&body)
+    && !payload.error.is_empty()
+  {
+    let code = payload.code(kind);
+    return Err(classify_oauth_error(
+      kind,
+      &code,
+      payload.error_description,
+      Some(status.as_u16()),
+    ));
+  }
+
+  warn!(provider = provider_name, %status, "Provider user info endpoint returned an error");
+  Err(
+    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+      RathError::ProviderRejected {
+        code: None,
+        status: Some(status.as_u16()),
+      }
+    } else {
+      RathError::InvalidProviderResponse
+    },
+  )
 }
 
 #[cfg(feature = "github")]

@@ -219,7 +219,7 @@ impl YandexProvider {
         .get(self.user_info_url.clone())
         .header(reqwest::header::AUTHORIZATION, oauth_header)
         .header(reqwest::header::ACCEPT, JSON_ACCEPT),
-      parse_profile,
+      |body, _| parse_profile(body),
     )
     .await?;
 
@@ -384,6 +384,7 @@ struct YandexPhone {
 
 #[derive(Deserialize)]
 struct YandexProfile {
+  error: Option<serde::de::IgnoredAny>,
   id: Option<String>,
   login: Option<String>,
   display_name: Option<String>,
@@ -407,6 +408,9 @@ fn parse_profile(encoded: &[u8]) -> Result<VerifiedIdentity, RathError> {
     return Err(RathError::InvalidIdentity);
   };
 
+  if profile.error.is_some() {
+    return Err(RathError::InvalidProviderResponse);
+  }
   let username = trim_non_empty(profile.login);
   let display_name = trim_non_empty(profile.display_name)
     .or_else(|| trim_non_empty(profile.real_name))

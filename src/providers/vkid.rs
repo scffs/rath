@@ -165,7 +165,7 @@ impl VkIdProvider {
           ("client_id", self.client_id.as_ref()),
           ("access_token", tokens.access_token.expose_secret()),
         ]),
-      |body| parse_user_info(user_id, user_id.to_string(), body),
+      |body, _| parse_user_info(user_id, user_id.to_string(), body),
     )
     .await?;
     Ok(ExchangeResult { identity, tokens })

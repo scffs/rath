@@ -459,7 +459,7 @@ impl GithubConfig {
   /// Enables or disables fetching `GET /user/emails` to resolve a user's primary verified email.
   /// OAuth Apps must request `user:email` or `user`. GitHub Apps can use
   /// [`Self::without_scopes`] or `offline_access` with the email account permission.
-  /// The lookup reads up to ten pages of 100 addresses and 128 KiB in total.
+  /// The lookup reads up to ten pages of 100 addresses, with 14 seconds and 128 KiB for all pages.
   #[must_use]
   pub const fn with_fetch_primary_email(mut self, enabled: bool) -> Self {
     self.fetch_primary_email = enabled;
