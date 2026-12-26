@@ -14,7 +14,7 @@ use crate::{
   error::RathError,
   http::{
     AuthUrlParams, build_authorization_url, decode_oauth_200_error, exchange_token,
-    fetch_user_info_bytes, is_valid_access_token, parse_endpoint, split_scopes, trim_non_empty,
+    fetch_user_info, is_valid_access_token, parse_endpoint, split_scopes, trim_non_empty,
     validate_client_id, validate_secret, validate_user_agent,
   },
   types::{
@@ -170,20 +170,20 @@ impl GithubProvider {
     let bearer_header = build_bearer_header(&token.access_token)?;
     let emails_auth = self.fetch_primary_email.then(|| bearer_header.clone());
 
-    let profile_body = fetch_user_info_bytes(
+    let mut identity = fetch_user_info(
       ProviderKind::Github,
       self.get_api(&self.user_info_url, bearer_header),
+      parse_profile,
     )
     .await?;
-
-    let mut identity = parse_profile(&profile_body)?;
     if let Some(emails_auth) = emails_auth {
-      let emails_body = fetch_user_info_bytes(
+      let primary_email = fetch_user_info(
         ProviderKind::Github,
         self.get_api(&self.user_emails_url, emails_auth),
+        parse_primary_verified_email,
       )
       .await?;
-      if let Some(primary) = parse_primary_verified_email(&emails_body)? {
+      if let Some(primary) = primary_email {
         identity.email = Some(primary);
         identity.email_verified = Some(true);
       } else {

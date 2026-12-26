@@ -440,6 +440,7 @@ fn requests_errors_and_empty_builder_enforce_contracts() {
   }
 
   assert!(RathError::ProviderUnavailable.is_retryable());
+  assert!(!RathError::AuthorizationRestartRequired.is_retryable());
   assert!(!RathError::ProviderNotFound.is_retryable());
   assert!(!RathError::UnsupportedOperation.is_retryable());
   assert!(!RathError::InvalidFlow.is_retryable());

@@ -793,6 +793,46 @@ mod telegram_contracts {
   }
 
   #[tokio::test]
+  async fn telegram_jwks_outage_requires_a_new_code_only_after_exchange() {
+    let token = sign_rs256(Some("oidc-1"), &json!({"sub": "test"}));
+    let payload = json!({"access_token":"issued","token_type":"Bearer","id_token":token});
+    let (addr, _, server) = spawn_sequential_server(vec![
+      json_response("200 OK", &payload.to_string()),
+      json_response("503 Service Unavailable", "{}"),
+    ])
+    .await;
+    let auth = Rath::builder()
+      .telegram(
+        TelegramConfig::new("tg-client", "tg-secret")
+          .with_token_url(format!("http://{addr}/token"))
+          .with_jwks_url(format!("http://{addr}/keys")),
+      )
+      .build()
+      .expect("client");
+    let nonce = Nonce::generate();
+    let callback = CallbackCode::Telegram {
+      code: "one-time".into(),
+    };
+    let result = auth
+      .exchange(
+        ExchangeRequest::new(
+          &callback,
+          "https://app.example/cb",
+          &CsrfState::generate(),
+          PkcePair::generate().verifier(),
+        )
+        .with_nonce(&nonce),
+      )
+      .await;
+    assert_eq!(result.err(), Some(RathError::AuthorizationRestartRequired));
+    assert_eq!(
+      auth.verify_telegram_id_token(&token, &nonce).await.err(),
+      Some(RathError::ProviderUnavailable)
+    );
+    server.await.expect("server completes");
+  }
+
+  #[tokio::test]
   async fn telegram_exchange_maps_flow_and_token_endpoint_errors() {
     let (addr, _, server) = spawn_sequential_server(vec![
       json_response("200 OK", r#"{"error":"invalid_grant"}"#),
@@ -1443,12 +1483,12 @@ mod vkid_contracts {
         code: Some(OAuthErrorCode::InvalidToken),
         status: Some(200),
       },
-      RathError::ProviderUnavailable,
+      RathError::AuthorizationRestartRequired,
       RathError::ProviderRejected {
         code: Some(OAuthErrorCode::InvalidToken),
         status: Some(400),
       },
-      RathError::ProviderUnavailable,
+      RathError::AuthorizationRestartRequired,
       RathError::InvalidProviderResponse,
     ] {
       assert_eq!(auth.exchange(req()).await.err(), Some(want));

@@ -187,7 +187,8 @@ impl TelegramProvider {
     let token = decode_token_response(&body)?;
     let identity = self
       .verify_id_token_claims(&token.id_token, nonce, false)
-      .await?;
+      .await
+      .map_err(RathError::after_code_exchange)?;
     let tokens = TokenSet {
       access_token: cow_to_secret(token.access_token),
       token_type: token.token_type.into_owned(),

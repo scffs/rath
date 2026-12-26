@@ -559,7 +559,19 @@ pub(crate) async fn exchange_token(
 }
 
 #[cfg(any(feature = "yandex", feature = "vkid", feature = "github"))]
-pub(crate) async fn fetch_user_info_bytes(
+pub(crate) async fn fetch_user_info<T>(
+  kind: ProviderKind,
+  request: RequestBuilder,
+  parse: impl FnOnce(&[u8]) -> Result<T, RathError>,
+) -> Result<T, RathError> {
+  fetch_user_info_bytes(kind, request)
+    .await
+    .and_then(|body| parse(&body))
+    .map_err(RathError::after_code_exchange)
+}
+
+#[cfg(any(feature = "yandex", feature = "vkid", feature = "github"))]
+async fn fetch_user_info_bytes(
   kind: ProviderKind,
   request: RequestBuilder,
 ) -> Result<ResponseBody, RathError> {
@@ -584,6 +596,15 @@ pub(crate) async fn fetch_user_info_bytes(
     let body = read_response_body(response, USER_INFO_RESPONSE_MAX_BYTES)
       .await
       .unwrap_or(ResponseBody::Empty);
+
+    #[cfg(feature = "github")]
+    if kind == ProviderKind::Github
+      && status == StatusCode::FORBIDDEN
+      && serde_json::from_slice::<GithubApiError>(&body)
+        .is_ok_and(|error| error.message.contains("secondary rate limit"))
+    {
+      return Err(RathError::ProviderUnavailable);
+    }
 
     if let Ok(payload) = serde_json::from_slice::<OAuthErrorPayload>(&body)
       && !payload.error.is_empty()
@@ -620,6 +641,12 @@ pub(crate) async fn fetch_user_info_bytes(
       );
       error.rath_error()
     })
+}
+
+#[cfg(feature = "github")]
+#[derive(Deserialize)]
+struct GithubApiError {
+  message: String,
 }
 
 #[derive(Debug)]

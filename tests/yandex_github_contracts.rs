@@ -952,6 +952,8 @@ mod yandex_contracts {
       MockResponse::json(r#"{"error":"access_denied","error_description":"Nope"}"#),
       MockResponse::status_json("503 Service Unavailable", "x".repeat(70_000)),
       MockResponse::status_json("429 Too Many Requests", "x".repeat(70_000)),
+      MockResponse::json(r#"{"access_token":"redeemed"}"#),
+      MockResponse::status_json("503 Service Unavailable", "profile offline"),
       MockResponse::json(r#"{"access_token":"bad\u0007token"}"#),
       MockResponse::json(r#"{"access_token":"tok","token_type":"Basic"}"#),
       MockResponse::json(r#"{"access_token":"tok","refresh_token":"bad\u0007ref"}"#),
@@ -1009,6 +1011,7 @@ mod yandex_contracts {
       },
       RathError::ProviderUnavailable,
       RathError::ProviderUnavailable,
+      RathError::AuthorizationRestartRequired,
       RathError::InvalidProviderResponse,
       RathError::InvalidProviderResponse,
       RathError::InvalidProviderResponse,
@@ -1561,6 +1564,12 @@ mod github_contracts {
       MockResponse::status_json("403 Forbidden", r#"{"message":"secondary rate limit"}"#)
         .with_header("retry-after", "60"),
       MockResponse::json(r#"{"access_token": "tok"}"#),
+      MockResponse::status_json(
+        "403 Forbidden",
+        r#"{"message":"You have exceeded a secondary rate limit."}"#,
+      )
+      .with_header("x-ratelimit-remaining", "12"),
+      MockResponse::json(r#"{"access_token": "tok"}"#),
       MockResponse::status_json("403 Forbidden", r#"{"message":"Resource not accessible"}"#),
       MockResponse::json(r#"{"error": "application_suspended"}"#),
       MockResponse::json(r#"{"error": "incorrect_client_credentials"}"#),
@@ -1598,8 +1607,9 @@ mod github_contracts {
       code: "c".to_owned(),
     };
     let expected = [
-      RathError::ProviderUnavailable,
-      RathError::ProviderUnavailable,
+      RathError::AuthorizationRestartRequired,
+      RathError::AuthorizationRestartRequired,
+      RathError::AuthorizationRestartRequired,
       RathError::ProviderRejected {
         code: None,
         status: Some(403),

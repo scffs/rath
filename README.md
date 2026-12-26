@@ -114,6 +114,8 @@ async fn finish_login(
 }
 ```
 
+If `exchange` returns `AuthorizationRestartRequired`, the provider issued tokens but an identity request failed. Start a new login. Never replay a redeemed code. A network timeout can also leave the exchange outcome unknown.
+
 ## Security & performance highlights
 
 - **Typed protocol primitives**: `CsrfState`, `Nonce`, `PkceVerifier` (RFC 7636 `43..=128` validated, `SecretString`-backed), and stack-allocated 43-byte `PkceChallenge` (`0` heap allocs) prevent parameter-swap bugs and secret leaks.

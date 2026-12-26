@@ -11,7 +11,7 @@ use crate::{
   error::RathError,
   http::{
     AuthUrlParams, build_authorization_url, build_basic_auth_header, decode_oauth_200_error,
-    exchange_token, fetch_user_info_bytes, is_valid_access_token, parse_endpoint, split_scopes,
+    exchange_token, fetch_user_info, is_valid_access_token, parse_endpoint, split_scopes,
     trim_non_empty, validate_client_id, validate_secret,
   },
   types::{
@@ -197,17 +197,16 @@ impl YandexProvider {
     let token = decode_token_response(&body)?;
     let oauth_header = build_oauth_header(&token.access_token)?;
 
-    let profile_body = fetch_user_info_bytes(
+    let identity = fetch_user_info(
       ProviderKind::Yandex,
       self
         .client
         .get(self.user_info_url.clone())
         .header(reqwest::header::AUTHORIZATION, oauth_header)
         .header(reqwest::header::ACCEPT, JSON_ACCEPT),
+      parse_profile,
     )
     .await?;
-
-    let identity = parse_profile(&profile_body)?;
     let tokens = into_token_set(token);
 
     Ok(ExchangeResult { identity, tokens })

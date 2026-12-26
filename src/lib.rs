@@ -333,7 +333,9 @@ impl Rath {
   /// [`RathError::UserDenied`] if the user canceled authorization,
   /// [`RathError::ProviderRejected`] if the code/grant was rejected,
   /// [`RathError::InvalidIdentity`] if the returned profile or ID token fails verification,
-  /// [`RathError::ProviderUnavailable`] for network/timeout/rate-limit/5xx failures, or
+  /// [`RathError::ProviderUnavailable`] for transient token endpoint failures,
+  /// [`RathError::AuthorizationRestartRequired`] when the identity service is unavailable
+  /// after the code was redeemed, or
   /// [`RathError::InvalidProviderResponse`] for malformed or oversized upstream payloads.
   pub async fn exchange(&self, request: ExchangeRequest<'_>) -> Result<ExchangeResult, RathError> {
     self

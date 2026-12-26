@@ -11,7 +11,7 @@ use crate::{
   error::RathError,
   http::{
     AuthUrlParams, build_authorization_url, decode_oauth_200_error, exchange_token,
-    fetch_user_info_bytes, is_valid_access_token, parse_endpoint, split_scopes, trim_non_empty,
+    fetch_user_info, is_valid_access_token, parse_endpoint, split_scopes, trim_non_empty,
     validate_client_id, validate_secret,
   },
   types::{
@@ -173,7 +173,7 @@ impl VkIdProvider {
     .await?;
 
     let token = decode_token_response(&body, request.state.as_str())?;
-    let profile_body = fetch_user_info_bytes(
+    let identity = fetch_user_info(
       ProviderKind::VkId,
       self
         .client
@@ -183,10 +183,9 @@ impl VkIdProvider {
           ("client_id", self.client_id.as_ref()),
           ("access_token", token.access_token.as_ref()),
         ]),
+      |body| parse_user_info(token.user_id, token.user_id.to_string(), body),
     )
     .await?;
-
-    let identity = parse_user_info(token.user_id, token.user_id.to_string(), &profile_body)?;
     let tokens = TokenSet {
       access_token: cow_to_secret(token.access_token),
       token_type: token
