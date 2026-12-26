@@ -344,19 +344,41 @@ pub(crate) struct AuthUrlParams<'a> {
 ))]
 pub(crate) fn build_authorization_url(params: &AuthUrlParams<'_>) -> Result<Url, RathError> {
   for &(key, _) in params.extra_params {
-    if matches!(
-      key,
-      "response_type"
-        | "client_id"
-        | "redirect_uri"
-        | "scope"
-        | "state"
-        | "code_challenge"
-        | "code_challenge_method"
-        | "nonce"
-    ) || params.provider_params.iter().any(|&(name, _)| name == key)
+    if key.is_empty()
+      || key.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+      || matches!(
+        key,
+        "response_type"
+          | "client_id"
+          | "redirect_uri"
+          | "scope"
+          | "state"
+          | "code_challenge"
+          | "code_challenge_method"
+          | "nonce"
+          | "code"
+          | "code_verifier"
+          | "grant_type"
+          | "client_secret"
+          | "client_assertion"
+          | "service_token"
+          | "access_token"
+          | "refresh_token"
+          | "id_token"
+          | "password"
+      )
+      || params.provider_params.iter().any(|&(name, _)| name == key)
     {
       return Err(RathError::InvalidFlow);
+    }
+  }
+  if let [_, _, ..] = params.extra_params {
+    // RFC 8707 permits multiple resource indicators on a single authorization request.
+    let mut names = std::collections::HashSet::with_capacity(params.extra_params.len());
+    for &(key, _) in params.extra_params {
+      if key != "resource" && !names.insert(key) {
+        return Err(RathError::InvalidFlow);
+      }
     }
   }
 

@@ -716,6 +716,50 @@ mod telegram_contracts {
   }
 
   #[tokio::test]
+  async fn telegram_checks_subject_and_issuance_time_and_requires_a_phone_for_verification() {
+    let now = now_unix();
+    let nonce = Nonce::generate();
+    let auth = telegram_rath_with_static_jwks(&[TelegramSigningAlg::Rs256]);
+    let longest = "x".repeat(255);
+    let mut claims = json!({
+      "iss": "https://oauth.telegram.org",
+      "sub": longest,
+      "aud": "tg-bot-client",
+      "exp": now + 300,
+      "iat": now + 10,
+      "nonce": nonce.as_str(),
+      "phone_number": " ",
+      "phone_number_verified": true
+    });
+    let signed = sign_rs256(Some("oidc-1"), &claims);
+    let identity = auth
+      .verify_telegram_id_token(&signed, &nonce)
+      .await
+      .expect("small clock skew");
+    assert_eq!(identity.subject, longest);
+    assert_eq!(identity.phone, None);
+    assert_eq!(identity.phone_verified, None);
+
+    for (sub, issued, expires) in [
+      ("valid", now + 600, now + 900),
+      ("valid", now, now),
+      ("valid", now + 10, now + 5),
+      ("user\nname", now, now + 300),
+      (&"x".repeat(256), now, now + 300),
+    ] {
+      claims["sub"] = json!(sub);
+      claims["iat"] = json!(issued);
+      claims["exp"] = json!(expires);
+      let token = sign_rs256(Some("oidc-1"), &claims);
+      assert_eq!(
+        auth.verify_telegram_id_token(&token, &nonce).await.err(),
+        Some(RathError::InvalidIdentity),
+        "sub={sub:?} iat={issued} exp={expires}"
+      );
+    }
+  }
+
+  #[tokio::test]
   async fn telegram_verify_id_token_rejects_forged_expired_and_mismatched_tokens() {
     let now = now_unix();
     let nonce = Nonce::generate();
@@ -1203,6 +1247,19 @@ mod vkid_contracts {
       "code_challenge",
       "code_challenge_method",
       "nonce",
+      "code_verifier",
+      "client_secret",
+      "service_token",
+      "access_token",
+      "refresh_token",
+      "id_token",
+      "client_assertion",
+      "password",
+      "grant_type",
+      "code",
+      "",
+      " state",
+      "a\tb",
       "provider",
     ] {
       assert_eq!(
@@ -1218,6 +1275,39 @@ mod vkid_contracts {
         "{key}"
       );
     }
+  }
+
+  #[test]
+  fn authorization_rejects_duplicate_options_but_allows_multiple_resource_indicators() {
+    let auth = Rath::builder()
+      .vkid(VkIdConfig::new("vk-client"))
+      .build()
+      .expect("client");
+    let start = AuthorizationStart::vkid(VkIdService::VkId);
+    let flow = |options: &[(&str, &str)]| {
+      auth.start_authorization_with(&start, "https://app.example/cb", None, options)
+    };
+    assert_eq!(
+      flow(&[("prompt", "login"), ("other", "ok"), ("prompt", "consent")]).err(),
+      Some(RathError::InvalidFlow)
+    );
+    let resources = ["https://first.example/", "https://second.example/"];
+    let result = flow(&[
+      ("resource", resources[0]),
+      ("prompt", "login consent"),
+      ("resource", resources[1]),
+    ])
+    .expect("single prompt");
+    let values = |name: &str| {
+      result
+        .url
+        .query_pairs()
+        .filter(|(k, _)| k == name)
+        .map(|(_, v)| v.into_owned())
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(values("resource"), resources);
+    assert_eq!(values("prompt"), ["login consent"]);
   }
 
   fn assert_vkid_post_form_wire(
