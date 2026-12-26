@@ -243,6 +243,7 @@ fn callback_checks_state_before_returning_codes_or_errors() {
   let kind = ProviderKind::Github;
   for field in [
     ("code", "one"),
+    ("error", ""),
     ("error", "access_denied"),
     ("error", "invalid_scope"),
   ] {
@@ -295,6 +296,17 @@ fn callback_rejects_ambiguous_responses() {
       "{extra:?}"
     );
   }
+  assert_eq!(
+    parse_callback(ProviderKind::Github, [("error", " ")]),
+    Err(RathError::InvalidFlow)
+  );
+  assert_eq!(
+    parse_callback(
+      ProviderKind::Github,
+      [("code", ""), ("error", "access_denied")]
+    ),
+    Err(RathError::InvalidFlow)
+  );
   let duplicate_device = valid
     .into_iter()
     .chain([("device_id", "a"), ("device_id", "b")]);

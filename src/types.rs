@@ -597,8 +597,8 @@ where
   if expected_state.is_some() && state.as_ref() != expected_state {
     return Err(RathError::InvalidFlow);
   }
-  if let Some(error_code) = error.filter(|e| !e.as_ref().is_empty()) {
-    if code.is_some() {
+  if let Some(error_code) = error {
+    if code.is_some() || error_code.as_ref().trim().is_empty() {
       return Err(RathError::InvalidFlow);
     }
     let parsed = OAuthErrorCode::from_wire(error_code.as_ref());

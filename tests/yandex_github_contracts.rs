@@ -1477,6 +1477,9 @@ mod github_contracts {
       MockResponse::json(r#"{"access_token": "tok-3"}"#),
       MockResponse::json(r#"{"id": 103, "login": "bad-emails"}"#),
       MockResponse::json("not-json"),
+      MockResponse::json(r#"{"access_token": "tok-4"}"#),
+      MockResponse::json(r#"{"id": 104, "login": "email-outage"}"#),
+      MockResponse::status_json("503 Service Unavailable", "{}"),
     ])
     .await;
 
@@ -1526,18 +1529,23 @@ mod github_contracts {
     assert_eq!(unverified.identity.email, None);
     assert_eq!(unverified.identity.email_verified, None);
 
-    assert_eq!(
-      auth
-        .exchange(ExchangeRequest::new(
-          &cb,
-          REDIRECT_URI,
-          &state,
-          pkce.verifier(),
-        ))
-        .await
-        .err(),
-      Some(RathError::InvalidProviderResponse)
-    );
+    for expected in [
+      RathError::InvalidProviderResponse,
+      RathError::AuthorizationRestartRequired,
+    ] {
+      assert_eq!(
+        auth
+          .exchange(ExchangeRequest::new(
+            &cb,
+            REDIRECT_URI,
+            &state,
+            pkce.verifier()
+          ))
+          .await
+          .err(),
+        Some(expected)
+      );
+    }
 
     let captured = server.finish().await;
     assert_eq!(captured[2].method, "GET");
@@ -1561,8 +1569,7 @@ mod github_contracts {
       MockResponse::status_json("403 Forbidden", r#"{"message":"API rate limit exceeded"}"#)
         .with_header("x-ratelimit-remaining", "0"),
       MockResponse::json(r#"{"access_token": "tok"}"#),
-      MockResponse::status_json("403 Forbidden", r#"{"message":"secondary rate limit"}"#)
-        .with_header("retry-after", "60"),
+      MockResponse::status_json("403 Forbidden", "{}").with_header("retry-after", "60"),
       MockResponse::json(r#"{"access_token": "tok"}"#),
       MockResponse::status_json(
         "403 Forbidden",
