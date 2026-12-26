@@ -273,7 +273,8 @@ pub struct JwksResolver {
   fetcher: Arc<dyn JwksFetcher>,
   clock: Arc<dyn MonotonicClock>,
   cache: Mutex<JwksCache>,
-  refresh: Mutex<()>,
+  // After a queued download times out, skip retries from the older part of the queue.
+  refresh: Mutex<Option<time::Instant>>,
 }
 
 impl JwksResolver {
@@ -290,7 +291,7 @@ impl JwksResolver {
       fetcher,
       clock,
       cache: Mutex::new(JwksCache::default()),
-      refresh: Mutex::new(()),
+      refresh: Mutex::new(None),
     }
   }
 
@@ -351,18 +352,18 @@ impl JwksResolver {
     // Only refreshes serialize behind the network call; valid cached keys do
     // not wait for an unrelated key ID to be fetched.
     let timeout = self.fetcher.refresh_timeout();
-    let deadline = timeout.and_then(|limit| time::Instant::now().checked_add(limit));
-    let (_refresh, waited) = match (self.refresh.try_lock(), deadline) {
-      (Ok(guard), _) => (guard, false),
-      (Err(_), Some(end)) => match time::timeout_at(end, self.refresh.lock()).await {
-        Ok(guard) => (guard, true),
-        Err(_) => {
-          return self
-            .wait_timeout(key_id, expected_algorithm, clock_now())
-            .await;
-        }
-      },
-      (Err(_), None) => (self.refresh.lock().await, true),
+    let queued_at = time::Instant::now();
+    let deadline = timeout.and_then(|limit| queued_at.checked_add(limit));
+    let (permit, dequeued_at) = match (self.refresh.try_lock(), deadline) {
+      (Ok(guard), _) => (Some(guard), None),
+      (Err(_), Some(end)) => {
+        let permit = time::timeout_at(end, self.refresh.lock())
+          .await
+          .ok()
+          .filter(|guard| guard.is_none_or(|cutoff| queued_at >= cutoff));
+        (permit, Some(time::Instant::now()))
+      }
+      (Err(_), None) => (Some(self.refresh.lock().await), None),
     };
     let mut cache = self.cache.lock().await;
     let checked_at = clock_now();
@@ -377,6 +378,13 @@ impl JwksResolver {
     if can_share || (cache.refresh_error.is_some() && cache.active_backoff(checked_at).is_some()) {
       return cache.result_after_shared_refresh(key_id, expected_algorithm, checked_at);
     }
+
+    // A completed refresh, including a rejected document, takes precedence over a local timeout.
+    let Some(mut retry_cutoff) = permit else {
+      return cache
+        .last_known_good(key_id, expected_algorithm, checked_at)
+        .ok_or(RathError::ProviderUnavailable);
+    };
 
     // Revalidation-only responses can otherwise queue one full request per waiter.
     if checked_at.saturating_duration_since(started_at)
@@ -393,11 +401,14 @@ impl JwksResolver {
     let fetch = match deadline {
       Some(end) => match time::timeout_at(end, refresh).await {
         Ok(response) => response,
-        // A shortened deadline is local to this waiter, not a provider failure.
-        Err(_) if waited => {
-          return self
-            .wait_timeout(key_id, expected_algorithm, clock_now())
-            .await;
+        Err(_) if dequeued_at.is_some() => {
+          // Repeating nearly expired requests can starve the whole queue. Let
+          // arrivals during this download try again without provider backoff.
+          *retry_cutoff = dequeued_at;
+          let cache = self.cache.lock().await;
+          return cache
+            .last_known_good(key_id, expected_algorithm, clock_now())
+            .ok_or(RathError::ProviderUnavailable);
         }
         Err(_) => Err(JwksFetchError::Unavailable),
       },
@@ -405,20 +416,6 @@ impl JwksResolver {
     };
     let mut cache = self.cache.lock().await;
     cache.apply_fetch(key_id, expected_algorithm, fetch, clock_now())
-  }
-
-  async fn wait_timeout(
-    &self,
-    key_id: &str,
-    expected_algorithm: Option<Algorithm>,
-    now: Instant,
-  ) -> Result<Arc<DecodingKey>, RathError> {
-    self
-      .cache
-      .lock()
-      .await
-      .last_known_good(key_id, expected_algorithm, now)
-      .ok_or(RathError::ProviderUnavailable)
   }
 
   async fn refresh_document(
@@ -630,7 +627,10 @@ impl JwksCache {
     self.policy = response.policy.unwrap_or(self.policy);
     if self.policy == JwksCachePolicy::NoStore {
       let found = self.lookup_key(key_id, expected_algorithm);
-      *self = Self::default();
+      *self = Self {
+        generation: self.generation,
+        ..Self::default()
+      };
       return found.unwrap_or(Err(RathError::InvalidIdentity));
     }
     if !self.is_fresh(now) {

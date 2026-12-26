@@ -13,8 +13,8 @@ use std::{
 use async_trait::async_trait;
 use jsonwebtoken::Algorithm;
 use rath::{
-  HttpJwksFetcher, JwksFetch, JwksFetchError, JwksFetcher, JwksResolver, MonotonicClock, RathError,
-  SystemMonotonicClock,
+  HttpJwksFetcher, JwksCachePolicy, JwksFetch, JwksFetchError, JwksFetcher, JwksResolver,
+  MonotonicClock, RathError, SystemMonotonicClock,
 };
 use serde_json::json;
 use tokio::{
@@ -125,6 +125,7 @@ struct BarrierFetcher {
   release: Notify,
   responses: StdMutex<VecDeque<Result<JwksFetch, JwksFetchError>>>,
   block_on_call: usize,
+  timeout: Option<Duration>,
   age: Duration,
 }
 
@@ -136,6 +137,7 @@ impl BarrierFetcher {
       release: Notify::new(),
       responses: StdMutex::new(responses.into()),
       block_on_call,
+      timeout: None,
       age: Duration::ZERO,
     }
   }
@@ -147,6 +149,10 @@ impl BarrierFetcher {
 
 #[async_trait]
 impl JwksFetcher for BarrierFetcher {
+  fn refresh_timeout(&self) -> Option<Duration> {
+    self.timeout
+  }
+
   async fn fetch(&self, _etag: Option<String>) -> Result<JwksFetch, JwksFetchError> {
     let call_idx = self.calls.fetch_add(1, Ordering::SeqCst);
     if call_idx == self.block_on_call {
@@ -955,6 +961,84 @@ async fn serve_delayed_documents(listener: &TcpListener, responses: [(Vec<u8>, u
   }
 }
 
+struct UncachedFetcher;
+
+#[async_trait]
+impl JwksFetcher for UncachedFetcher {
+  fn refresh_timeout(&self) -> Option<Duration> {
+    Some(Duration::from_secs(1))
+  }
+
+  async fn fetch(&self, _: Option<String>) -> Result<JwksFetch, JwksFetchError> {
+    tokio::time::sleep(Duration::from_millis(310)).await;
+    Ok(JwksFetch::Modified {
+      encoded: jwks_bytes(&["k"]),
+      max_age: None,
+      etag: None,
+    })
+  }
+
+  async fn fetch_with_policy(
+    &self,
+    etag: Option<String>,
+  ) -> Result<(JwksFetch, Duration, Option<JwksCachePolicy>), JwksFetchError> {
+    Ok((
+      self.fetch(etag).await?,
+      Duration::ZERO,
+      Some(JwksCachePolicy::NoStore),
+    ))
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn short_waiter_deadlines_cannot_starve_later_logins() {
+  let resolver = Arc::new(JwksResolver::new(Arc::new(UncachedFetcher)));
+  let mut requests = Vec::new();
+  // Each response is fast enough in isolation, but arrivals outpace serial downloads.
+  for _ in 0..30 {
+    let client = resolver.clone();
+    requests.push(tokio::spawn(async move { client.resolve("k").await }));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+  }
+
+  let mut recovered = false;
+  for (position, task) in requests.into_iter().enumerate() {
+    match task.await.expect("login") {
+      Ok(_) => recovered |= position >= 20,
+      Err(error) => assert_eq!(error, RathError::ProviderUnavailable),
+    }
+  }
+  assert!(
+    recovered,
+    "new arrivals must still be able to finish a download"
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn arrivals_during_a_shortened_download_keep_their_own_budget() {
+  let resolver = JwksResolver::new(Arc::new(UncachedFetcher));
+  let mut owner = std::pin::pin!(resolver.resolve("k"));
+  let mut next = std::pin::pin!(resolver.resolve("k"));
+  let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+  assert!(owner.as_mut().poll(&mut context).is_pending());
+  assert!(next.as_mut().poll(&mut context).is_pending());
+
+  tokio::time::advance(Duration::from_millis(750)).await;
+  owner.await.expect("first download fits");
+  assert!(next.as_mut().poll(&mut context).is_pending());
+  let mut simultaneous = std::pin::pin!(resolver.resolve("k"));
+  assert!(simultaneous.as_mut().poll(&mut context).is_pending());
+  tokio::time::advance(Duration::from_millis(100)).await;
+  let mut later = std::pin::pin!(resolver.resolve("k"));
+  assert!(later.as_mut().poll(&mut context).is_pending());
+
+  assert_eq!(next.await.err(), Some(RathError::ProviderUnavailable));
+  simultaneous
+    .await
+    .expect("new caller at the start of the download");
+  later.await.expect("new caller during the download");
+}
+
 #[tokio::test]
 async fn a_waiters_shorter_deadline_does_not_create_shared_backoff() {
   let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
@@ -1009,6 +1093,40 @@ async fn a_cancelled_custom_refresh_does_not_restart_expired_waiters() {
     drop(owner);
     assert_eq!(waiter.await.err(), expected);
   }
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_waiter_observes_an_invalid_document_instead_of_using_a_stale_key() {
+  let mut fetcher = BarrierFetcher::new(
+    1,
+    vec![
+      Ok(JwksFetch::Modified {
+        encoded: jwks_bytes(&["k"]),
+        max_age: Some(Duration::ZERO),
+        etag: None,
+      }),
+      Err(JwksFetchError::InvalidResponse),
+    ],
+  );
+  fetcher.timeout = Some(Duration::from_secs(1));
+  let fetcher = Arc::new(fetcher);
+  let resolver = JwksResolver::new(fetcher.clone());
+  resolver.resolve("k").await.expect("initial key");
+
+  let mut owner = std::pin::pin!(resolver.resolve("k"));
+  let mut first = std::pin::pin!(resolver.resolve("k"));
+  let mut last = std::pin::pin!(resolver.resolve("k"));
+  let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+  assert!(owner.as_mut().poll(&mut context).is_pending());
+  assert!(first.as_mut().poll(&mut context).is_pending());
+  assert!(last.as_mut().poll(&mut context).is_pending());
+
+  fetcher.release.notify_one();
+  assert_eq!(owner.await.err(), Some(RathError::InvalidProviderResponse));
+  // The next waiter owns the permit but has not yet been scheduled.
+  tokio::time::advance(Duration::from_secs(2)).await;
+  assert_eq!(last.await.err(), Some(RathError::InvalidProviderResponse));
+  assert_eq!(first.await.err(), Some(RathError::InvalidProviderResponse));
 }
 
 #[tokio::test]
@@ -1177,20 +1295,23 @@ async fn unreadable_cache_fields_do_not_enable_reuse() {
 }
 
 #[tokio::test]
-async fn concurrent_waiters_each_revalidate_after_no_store_replaces_a_cached_document() {
+async fn waiters_revalidate_after_no_store_and_share_the_next_cacheable_response() {
   let (addr, requests, server) = spawn_raw_jwks_server(vec![
     keys_response("Cache-Control: max-age=0"),
     keys_response("Cache-Control: no-store"),
-    keys_response("Cache-Control: max-age=60"),
+    keys_response("Cache-Control: max-age=0"),
+    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
   ])
   .await;
   let resolver = http_resolver(addr, Arc::new(ManualClock::new(Instant::now())));
   resolver.resolve("k").await.expect("initial key");
-  let (first, second) = tokio::join!(resolver.resolve("k"), resolver.resolve("k"));
+  let (first, second, third) =
+    tokio::join!(biased; resolver.resolve("k"), resolver.resolve("k"), resolver.resolve("k"));
   first.expect("validated");
   second.expect("validated independently");
+  third.expect("shared the response after no-store");
   assert_eq!(requests.lock().expect("requests").len(), 3);
-  server.await.expect("server");
+  server.abort();
 }
 
 #[tokio::test]
