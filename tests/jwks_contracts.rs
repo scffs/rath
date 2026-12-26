@@ -550,6 +550,22 @@ async fn last_known_good_applies_only_to_unavailable_and_expires_after_24h() {
 }
 
 #[tokio::test]
+async fn the_jwks_envelope_must_be_an_object() {
+  let payload: serde_json::Value = serde_json::from_slice(&jwks_bytes(&["k"])).expect("fixture");
+  let resolver = JwksResolver::new(Arc::new(ScriptedFetcher::new(vec![Ok(
+    JwksFetch::Modified {
+      encoded: serde_json::to_vec(&json!([payload["keys"]])).expect("fixture"),
+      max_age: None,
+      etag: None,
+    },
+  )])));
+  assert_eq!(
+    resolver.resolve("k").await.err(),
+    Some(RathError::InvalidProviderResponse)
+  );
+}
+
+#[tokio::test]
 async fn jwks_parser_handles_missing_kids_malformed_entries_and_policy_filters() {
   let mixed_payload = serde_json::to_vec(&json!({
     "keys": [

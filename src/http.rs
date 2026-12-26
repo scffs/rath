@@ -24,12 +24,6 @@ use reqwest::{
   feature = "github"
 ))]
 use secrecy::{ExposeSecret as _, SecretString};
-#[cfg(any(
-  feature = "telegram",
-  feature = "yandex",
-  feature = "vkid",
-  feature = "github"
-))]
 use serde::Deserialize;
 #[cfg(any(
   feature = "telegram",
@@ -46,6 +40,7 @@ use tracing::{debug, warn};
 ))]
 use url::Url;
 
+use crate::error::RathError;
 #[cfg(any(
   feature = "telegram",
   feature = "yandex",
@@ -53,7 +48,7 @@ use url::Url;
   feature = "github"
 ))]
 use crate::{
-  error::{ConfigError, OAuthErrorCode, RathError},
+  error::{ConfigError, OAuthErrorCode},
   pkce::{CsrfState, Nonce, PkceChallenge},
   types::ProviderKind,
 };
@@ -84,6 +79,14 @@ const TOKEN_RESPONSE_MAX_BYTES: usize = 64 * 1024;
 pub(crate) const USER_INFO_RESPONSE_MAX_BYTES: usize = 128 * 1024;
 #[cfg(feature = "oidc")]
 pub(crate) const JWKS_RESPONSE_MAX_BYTES: usize = 256 * 1024;
+
+// A derived struct also accepts positional arrays. Protocol objects require named fields.
+pub(crate) fn decode_object<'de, T: Deserialize<'de>>(body: &'de [u8]) -> Result<T, RathError> {
+  if !body.trim_ascii_start().starts_with(b"{") {
+    return Err(RathError::InvalidProviderResponse);
+  }
+  serde_json::from_slice(body).map_err(|_| RathError::InvalidProviderResponse)
+}
 
 /// Bounded HTTP response body with a zero-copy fast path for single-chunk payloads.
 #[derive(Debug)]
@@ -504,7 +507,7 @@ pub(crate) fn classify_oauth_error(
   feature = "github"
 ))]
 pub(crate) fn decode_oauth_200_error(kind: ProviderKind, encoded: &[u8]) -> Option<RathError> {
-  let payload = serde_json::from_slice::<OAuthErrorPayload>(encoded).ok()?;
+  let payload = decode_object::<OAuthErrorPayload>(encoded).ok()?;
   if payload.error.is_empty() {
     return None;
   }
@@ -542,7 +545,7 @@ pub(crate) fn is_unavailable(status: StatusCode, headers: &HeaderMap) -> bool {
   feature = "github"
 ))]
 fn map_error_status(kind: ProviderKind, status: StatusCode, encoded: &[u8]) -> RathError {
-  if let Ok(payload) = serde_json::from_slice::<OAuthErrorPayload>(encoded)
+  if let Ok(payload) = decode_object::<OAuthErrorPayload>(encoded)
     && !payload.error.is_empty()
   {
     let code = payload.code(kind);
@@ -681,13 +684,13 @@ pub(crate) async fn user_info_response(
   #[cfg(feature = "github")]
   if kind == ProviderKind::Github
     && status == StatusCode::FORBIDDEN
-    && serde_json::from_slice::<GithubApiError>(&body)
+    && decode_object::<GithubApiError>(&body)
       .is_ok_and(|error| error.message.contains("secondary rate limit"))
   {
     return Err(RathError::ProviderUnavailable);
   }
 
-  if let Ok(payload) = serde_json::from_slice::<OAuthErrorPayload>(&body)
+  if let Ok(payload) = decode_object::<OAuthErrorPayload>(&body)
     && !payload.error.is_empty()
   {
     let code = payload.code(kind);

@@ -3,6 +3,7 @@ use std::{borrow::Cow, net::IpAddr, time::Duration};
 use reqwest::Client;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use tracing::warn;
 use url::Url;
 
@@ -10,7 +11,7 @@ use crate::{
   config::VkIdConfig,
   error::RathError,
   http::{
-    AuthUrlParams, build_authorization_url, decode_oauth_200_error, exchange_token,
+    AuthUrlParams, build_authorization_url, decode_oauth_200_error, decode_object, exchange_token,
     fetch_user_info, full_name, is_valid_access_token, parse_endpoint, profile_avatar,
     split_scopes, trim_non_empty, validate_client_id, validate_refresh_token, validate_secret,
   },
@@ -354,7 +355,7 @@ fn decode_token_response<'a>(
   encoded: &'a [u8],
   expected_state: &str,
 ) -> Result<VkIdTokenResponse<'a>, RathError> {
-  let Ok(mut token) = serde_json::from_slice::<VkIdTokenResponse<'a>>(encoded) else {
+  let Ok(mut token) = decode_object::<VkIdTokenResponse<'a>>(encoded) else {
     if let Some(error) = decode_oauth_200_error(ProviderKind::VkId, encoded) {
       return Err(error);
     }
@@ -388,7 +389,7 @@ struct VkIdActionResponse<'a> {
 }
 
 fn parse_action_response(encoded: &[u8]) -> Result<(), RathError> {
-  let Ok(action) = serde_json::from_slice::<VkIdActionResponse<'_>>(encoded) else {
+  let Ok(action) = decode_object::<VkIdActionResponse<'_>>(encoded) else {
     if let Some(err) = decode_oauth_200_error(ProviderKind::VkId, encoded) {
       return Err(err);
     }
@@ -425,7 +426,7 @@ struct VkIdUserInfoEnvelope<'a> {
   #[serde(default, borrow)]
   error: Option<Cow<'a, str>>,
   #[serde(default, borrow)]
-  user: Option<VkIdUser<'a>>,
+  user: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -453,7 +454,7 @@ fn parse_user_info(
   subject: String,
   encoded: &[u8],
 ) -> Result<VerifiedIdentity, RathError> {
-  let Ok(envelope) = serde_json::from_slice::<VkIdUserInfoEnvelope<'_>>(encoded) else {
+  let Ok(envelope) = decode_object::<VkIdUserInfoEnvelope<'_>>(encoded) else {
     if let Some(err) = decode_oauth_200_error(ProviderKind::VkId, encoded) {
       return Err(err);
     }
@@ -467,7 +468,8 @@ fn parse_user_info(
     );
   }
 
-  let user = envelope.user.ok_or(RathError::InvalidIdentity)?;
+  let raw = envelope.user.ok_or(RathError::InvalidIdentity)?;
+  let user: VkIdUser<'_> = decode_object(raw.get().as_bytes())?;
   if let Some(raw_user_id) = user.user_id {
     let matches = match raw_user_id {
       VkIdUserId::Number(id) => id == expected_user_id,

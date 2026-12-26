@@ -20,7 +20,7 @@ exclude = [
 
 [features]
 default = ["telegram", "yandex", "vkid", "github", "reqwest-rustls"]
-oidc = ["dep:jsonwebtoken", "dep:tokio", "dep:async-trait", "dep:serde_json", "serde_json?/raw_value"]
+oidc = ["dep:jsonwebtoken", "dep:tokio", "dep:async-trait", "dep:serde_json"]
 telegram = ["oidc"]
 yandex = ["dep:serde_json"]
 vkid = ["dep:serde_json"]
@@ -38,7 +38,7 @@ rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["gzip", "form", "query"] }
 secrecy = { version = "0.10", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0", optional = true }
+serde_json = { version = "1.0", features = ["raw_value"], optional = true }
 sha2 = "0.11"
 thiserror = "2.0"
 tokio = { version = "1", features = ["sync", "time"], optional = true }

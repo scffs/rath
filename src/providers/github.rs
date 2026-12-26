@@ -6,6 +6,7 @@ use reqwest::{
 };
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use tracing::warn;
 use url::Url;
 
@@ -14,8 +15,8 @@ use crate::{
   error::RathError,
   http::{
     AuthUrlParams, PROVIDER_REQUEST_TIMEOUT, USER_INFO_RESPONSE_MAX_BYTES, build_authorization_url,
-    decode_oauth_200_error, exchange_token, fetch_user_info, is_valid_access_token, parse_endpoint,
-    profile_avatar, scope_names, split_scopes, trim_non_empty, user_info_response,
+    decode_oauth_200_error, decode_object, exchange_token, fetch_user_info, is_valid_access_token,
+    parse_endpoint, profile_avatar, scope_names, split_scopes, trim_non_empty, user_info_response,
     validate_client_id, validate_refresh_token, validate_secret, validate_user_agent,
   },
   types::{
@@ -326,7 +327,7 @@ struct GithubTokenResponse<'a> {
 }
 
 fn decode_token_response(encoded: &[u8]) -> Result<GithubTokenResponse<'_>, RathError> {
-  let Ok(mut token) = serde_json::from_slice::<GithubTokenResponse<'_>>(encoded) else {
+  let Ok(mut token) = decode_object::<GithubTokenResponse<'_>>(encoded) else {
     if let Some(error) = decode_oauth_200_error(ProviderKind::Github, encoded) {
       return Err(error);
     }
@@ -383,8 +384,7 @@ struct GithubEmail {
 }
 
 fn parse_profile(encoded: &[u8]) -> Result<VerifiedIdentity, RathError> {
-  let profile: GithubProfile =
-    serde_json::from_slice(encoded).map_err(|_| RathError::InvalidProviderResponse)?;
+  let profile: GithubProfile = decode_object(encoded)?;
   let Some(id) = profile.id.filter(|&id| id > 0) else {
     if let Some(err) = decode_oauth_200_error(ProviderKind::Github, encoded) {
       return Err(err);
@@ -419,13 +419,16 @@ fn has_email_scope(scope: &str) -> bool {
 }
 
 fn parse_primary_verified_email(encoded: &[u8]) -> Result<Option<String>, RathError> {
-  let emails: Vec<GithubEmail> =
+  let emails: Vec<&RawValue> =
     serde_json::from_slice(encoded).map_err(|_| RathError::InvalidProviderResponse)?;
-  Ok(emails.into_iter().find_map(|entry| {
-    (entry.primary && entry.verified)
-      .then(|| trim_non_empty(entry.email))
-      .flatten()
-  }))
+  let mut primary = None;
+  for raw in emails {
+    let entry: GithubEmail = decode_object(raw.get().as_bytes())?;
+    if primary.is_none() && entry.primary && entry.verified {
+      primary = trim_non_empty(entry.email);
+    }
+  }
+  Ok(primary)
 }
 
 fn build_bearer_header(access_token: &str) -> Result<HeaderValue, RathError> {

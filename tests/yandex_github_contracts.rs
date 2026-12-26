@@ -813,6 +813,8 @@ mod yandex_contracts {
       MockResponse::json(r#"{"access_token":"tok"}"#),
       MockResponse::json(r#"{"id":"42","error":"invalid_token"}"#),
       MockResponse::json(r#"{"access_token":"tok"}"#),
+      MockResponse::json(r#"{"id":"42","default_phone":["+123456789"]}"#),
+      MockResponse::json(r#"{"access_token":"tok"}"#),
       MockResponse::json("not-json"),
     ])
     .await;
@@ -830,6 +832,7 @@ mod yandex_contracts {
         code: Some(OAuthErrorCode::InvalidToken),
         status: Some(200),
       },
+      RathError::InvalidProviderResponse,
       RathError::InvalidProviderResponse,
       RathError::InvalidProviderResponse,
     ] {
@@ -945,6 +948,7 @@ mod yandex_contracts {
       MockResponse::json("{}"),
       MockResponse::json(""),
       MockResponse::json("not-json"),
+      MockResponse::json(r#"["ok"]"#),
     ])
     .await;
 
@@ -977,7 +981,7 @@ mod yandex_contracts {
         status: Some(200),
       })
     );
-    for _ in 0..5 {
+    for _ in 0..6 {
       assert_eq!(
         form_auth.revoke_token(req).await,
         Err(RathError::InvalidProviderResponse)
@@ -1950,6 +1954,37 @@ mod github_contracts {
   }
 
   #[tokio::test]
+  async fn github_rejects_positional_arrays_in_identity_responses() {
+    for (profile, email_page) in [
+      ("[null,42,null,null,null,null]", None),
+      (
+        GITHUB_33_FIELD_USER_JSON,
+        Some(r#"[["address@example.com",true,true]]"#),
+      ),
+      (
+        GITHUB_33_FIELD_USER_JSON,
+        Some(r#"[{"email":"primary@example.com","primary":true,"verified":true},[]]"#),
+      ),
+    ] {
+      let mut responses = vec![
+        MockResponse::json(GITHUB_FULL_TOKEN_JSON),
+        MockResponse::json(profile),
+      ];
+      if let Some(page) = email_page {
+        responses.push(MockResponse::json(page));
+      }
+      let server = MockServer::spawn(responses).await;
+      let config = GithubConfig::new("id", "secret").with_scopes(["user:email"]);
+      let result = exchange_for_email(&server.base_url, config).await;
+      assert_eq!(result.err(), Some(RathError::InvalidProviderResponse));
+      assert_eq!(
+        server.finish().await.len(),
+        if email_page.is_some() { 3 } else { 2 }
+      );
+    }
+  }
+
+  #[tokio::test]
   async fn github_email_pages_share_one_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("loopback");
     let base_url = format!("http://{}", listener.local_addr().expect("address"));
@@ -1990,7 +2025,8 @@ mod github_contracts {
           {"email": "secondary@example.com", "primary": false, "verified": true},
           {"email": "unverified@example.com", "primary": true, "verified": false},
           {"email": "   ", "primary": true, "verified": true},
-          {"email": "primary@example.com", "primary": true, "verified": true}
+          {"email": "primary@example.com", "primary": true, "verified": true},
+          {"email": "later@example.com", "primary": true, "verified": true}
         ]"#,
       ),
       MockResponse::json(r#"{"access_token": "tok-2"}"#),

@@ -20,8 +20,8 @@ use url::Url;
 use crate::{
   error::RathError,
   http::{
-    JWKS_RESPONSE_MAX_BYTES, PROVIDER_REQUEST_TIMEOUT, ResponseBodyError, is_unavailable,
-    read_response_body,
+    JWKS_RESPONSE_MAX_BYTES, PROVIDER_REQUEST_TIMEOUT, ResponseBodyError, decode_object,
+    is_unavailable, read_response_body,
   },
 };
 
@@ -760,12 +760,11 @@ struct ParsedJwks {
 }
 
 fn parse_jwks(encoded_jwks: &[u8]) -> Result<ParsedJwks, RathError> {
-  let jwks: RawJwkSet<'_> = serde_json::from_slice(encoded_jwks).map_err(|_| {
+  let jwks: RawJwkSet<'_> = decode_object(encoded_jwks).inspect_err(|_| {
     warn!(
       bytes = encoded_jwks.len(),
       "JWKS response JSON could not be decoded"
     );
-    RathError::InvalidProviderResponse
   })?;
   // The number of array entries can far exceed the number of usable keys.
   let mut valid_keys = HashMap::with_capacity(jwks.keys.len().min(16));

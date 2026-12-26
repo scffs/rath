@@ -14,8 +14,9 @@ use crate::{
   error::{ConfigError, RathError},
   http::{
     AuthUrlParams, build_authorization_url, build_basic_auth_header, decode_oauth_200_error,
-    exchange_token, full_name, is_valid_access_token, parse_endpoint, profile_avatar, split_scopes,
-    trim_non_empty, validate_client_id, validate_refresh_token, validate_secret,
+    decode_object, exchange_token, full_name, is_valid_access_token, parse_endpoint,
+    profile_avatar, split_scopes, trim_non_empty, validate_client_id, validate_refresh_token,
+    validate_secret,
   },
   jwks::{HttpJwksFetcher, JwksResolver},
   pkce::Nonce,
@@ -325,7 +326,7 @@ struct TelegramTokenResponse<'a> {
 }
 
 fn decode_token_response(encoded: &[u8]) -> Result<TelegramTokenResponse<'_>, RathError> {
-  let Ok(mut token) = serde_json::from_slice::<TelegramTokenResponse<'_>>(encoded) else {
+  let Ok(mut token) = decode_object::<TelegramTokenResponse<'_>>(encoded) else {
     if let Some(error) = decode_oauth_200_error(ProviderKind::Telegram, encoded) {
       return Err(error);
     }

@@ -1598,6 +1598,8 @@ mod vkid_contracts {
       json_response("200 OK", &ok_token),
       json_response("400 Bad Request", r#"{"error":"slow_down"}"#),
       json_response("200 OK", &ok_token),
+      json_response("200 OK", r#"{"user":[55,null,null,null,null,null,true]}"#),
+      json_response("200 OK", &ok_token),
       json_response("200 OK", "not-json"),
     ])
     .await;
@@ -1628,6 +1630,7 @@ mod vkid_contracts {
         status: Some(400),
       },
       RathError::AuthorizationRestartRequired,
+      RathError::InvalidProviderResponse,
       RathError::InvalidProviderResponse,
     ] {
       assert_eq!(auth.exchange(req()).await.err(), Some(want));
@@ -1997,6 +2000,7 @@ mod vkid_contracts {
       json_response("202 Accepted", r#"{"response":1}"#),
       raw_response("202 Accepted", "", ""),
       raw_response("204 No Content", "", ""),
+      json_response("200 OK", "[1]"),
     ])
     .await;
 
@@ -2045,7 +2049,7 @@ mod vkid_contracts {
         Err(RathError::InvalidProviderResponse)
       );
     }
-    for _ in 0..2 {
+    for _ in 0..3 {
       assert_eq!(
         auth.revoke_token(revoke).await,
         Err(RathError::InvalidProviderResponse)
