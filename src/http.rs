@@ -4,7 +4,6 @@ use std::time::Duration;
 #[cfg(any(feature = "telegram", feature = "yandex"))]
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use reqwest::Response;
 #[cfg(any(feature = "telegram", feature = "yandex", feature = "github"))]
 use reqwest::header::HeaderValue;
 #[cfg(any(
@@ -13,8 +12,9 @@ use reqwest::header::HeaderValue;
   feature = "vkid",
   feature = "github"
 ))]
+use reqwest::{Client, RequestBuilder};
 use reqwest::{
-  Client, RequestBuilder, StatusCode,
+  Response, StatusCode,
   header::{self, HeaderMap},
 };
 #[cfg(any(
@@ -91,6 +91,17 @@ pub(crate) enum ResponseBody {
   Empty,
   Single(Bytes),
   Buffered(Vec<u8>),
+}
+
+#[cfg(feature = "oidc")]
+impl From<ResponseBody> for Vec<u8> {
+  fn from(body: ResponseBody) -> Self {
+    match body {
+      ResponseBody::Empty => Self::new(),
+      ResponseBody::Single(bytes) => bytes.into(),
+      ResponseBody::Buffered(vec) => vec,
+    }
+  }
 }
 
 impl Deref for ResponseBody {
@@ -449,15 +460,11 @@ pub(crate) fn decode_oauth_200_error(kind: ProviderKind, encoded: &[u8]) -> Opti
   ))
 }
 
-#[cfg(any(
-  feature = "telegram",
-  feature = "yandex",
-  feature = "vkid",
-  feature = "github"
-))]
-fn is_unavailable(status: StatusCode, headers: &HeaderMap) -> bool {
-  status == StatusCode::TOO_MANY_REQUESTS
-    || status.is_server_error()
+pub(crate) fn is_unavailable(status: StatusCode, headers: &HeaderMap) -> bool {
+  matches!(
+    status,
+    StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+  ) || status.is_server_error()
     || (status == StatusCode::FORBIDDEN
       && (headers.contains_key(header::RETRY_AFTER)
         || headers

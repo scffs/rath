@@ -66,8 +66,8 @@ pub use crate::config::VkIdConfig;
 pub use crate::config::YandexConfig;
 #[cfg(feature = "oidc")]
 pub use crate::jwks::{
-  HttpJwksFetcher, JwksFetch, JwksFetchError, JwksFetcher, JwksResolver, MonotonicClock,
-  SystemMonotonicClock,
+  HttpJwksFetcher, JwksCachePolicy, JwksFetch, JwksFetchError, JwksFetcher, JwksResolver,
+  MonotonicClock, SystemMonotonicClock,
 };
 use crate::providers::Provider;
 pub use crate::{
