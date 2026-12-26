@@ -45,7 +45,7 @@ rath = { git = "https://github.com/scffs/rath", branch = "main", default-feature
 
 ```rust
 use rath::{
-  AuthorizationStart, GithubConfig, ProviderKind, Rath, TelegramConfig, VkIdConfig, VkIdService,
+  AuthorizationFlow, AuthorizationStart, GithubConfig, ProviderKind, Rath, TelegramConfig, VkIdConfig, VkIdService,
   YandexConfig,
 };
 
@@ -63,24 +63,26 @@ fn build_client() -> Result<Rath, rath::RathError> {
     .build()
 }
 
-fn start_login(auth: &Rath) -> Result<(), rath::RathError> {
+fn start_login(auth: &Rath) -> Result<AuthorizationFlow, rath::RathError> {
   assert!(auth.is_enabled(ProviderKind::VkId));
 
   // Generates CsrfState, PkceVerifier, and (for Telegram) Nonce in one call.
   // Persist flow.state, flow.pkce_verifier, and flow.nonce server-side.
-  let flow = auth.start_authorization(
+  // Return an HTTP redirect to flow.url. Keep the query string out of logs.
+  auth.start_authorization(
     &AuthorizationStart::vkid(VkIdService::OkRu),
     "https://app.example/auth/vkid/callback",
-  )?;
-
-  // Return an HTTP redirect to flow.url. Keep the query string out of logs.
-  Ok(())
+  )
 }
 ```
 
-Use `RathBuilder::http_client(reqwest::Client)` to reuse an existing application HTTP client pool across direct providers, or `Rath::authorization_url(AuthorizationRequest { .. })` when managing `CsrfState` / `PkcePair` / `Nonce` explicitly.
+Telegram redirects require `openid`. With only `EdDSA` enabled, set `.with_scopes(["openid"])`. For GitHub OAuth Apps, include `user:email` or `user` when requesting the primary email. Use `.without_scopes()` for GitHub Apps with the corresponding account permission.
+
+Use `RathBuilder::http_client(reqwest::Client)` to reuse an application HTTP client pool across direct providers. Disable redirects and set a request timeout on the supplied client. Use `Rath::authorization_url(AuthorizationRequest { .. })` when managing `CsrfState`, `PkcePair`, and `Nonce` explicitly.
 
 ### 2. Parse the callback and exchange for an `ExchangeResult`
+
+Pass the original decoded query pairs so duplicate fields remain detectable. `parse_callback_with_state` checks the stored state on success, user cancellation, and provider errors. The lower-level `parse_callback` leaves state comparison to the application.
 
 ```rust
 use rath::{
@@ -117,6 +119,8 @@ async fn finish_login(
 If `exchange` returns `AuthorizationRestartRequired`, the provider issued tokens but an identity request failed. Start a new login. Never replay a redeemed code. A network timeout can also leave the exchange outcome unknown.
 
 Only `email_verified == Some(true)` indicates explicit verification. Yandex ID returns a contact address without a verification flag, so Rath leaves `email_verified` as `None`.
+
+Yandex token revocation requires a confidential client and a token issued for a `device_id`. Rath accepts the explicit `{"status":"ok"}` response as confirmation.
 
 ## Security & performance highlights
 
