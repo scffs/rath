@@ -580,17 +580,28 @@ pub(crate) async fn fetch_user_info<T>(
   request: RequestBuilder,
   parse: impl FnOnce(&[u8]) -> Result<T, RathError>,
 ) -> Result<T, RathError> {
-  fetch_user_info_bytes(kind, request)
+  let response = user_info_response(kind, request)
     .await
-    .and_then(|body| parse(&body))
-    .map_err(RathError::after_code_exchange)
+    .map_err(RathError::after_code_exchange)?;
+  let body = read_response_body(response, USER_INFO_RESPONSE_MAX_BYTES)
+    .await
+    .map_err(|error| {
+      warn!(
+        provider = kind.as_str(),
+        category = error.category(),
+        timeout = error.is_timeout(),
+        "Provider user info response body could not be read"
+      );
+      error.rath_error().after_code_exchange()
+    })?;
+  parse(&body).map_err(RathError::after_code_exchange)
 }
 
 #[cfg(any(feature = "yandex", feature = "vkid", feature = "github"))]
-async fn fetch_user_info_bytes(
+pub(crate) async fn user_info_response(
   kind: ProviderKind,
   request: RequestBuilder,
-) -> Result<ResponseBody, RathError> {
+) -> Result<Response, RathError> {
   let provider_name = kind.as_str();
   let response = request.send().await.map_err(|error| {
     warn!(
@@ -646,17 +657,10 @@ async fn fetch_user_info_bytes(
     );
   }
 
-  read_response_body(response, USER_INFO_RESPONSE_MAX_BYTES)
-    .await
-    .map_err(|error| {
-      warn!(
-        provider = provider_name,
-        category = error.category(),
-        timeout = error.is_timeout(),
-        "Provider user info response body could not be read"
-      );
-      error.rath_error()
-    })
+  if status != StatusCode::OK {
+    return Err(RathError::InvalidProviderResponse);
+  }
+  Ok(response)
 }
 
 #[cfg(feature = "github")]
@@ -783,28 +787,40 @@ pub(crate) fn split_scopes(scope: Option<&str>) -> Vec<String> {
     .unwrap_or_default()
 }
 
-#[cfg(any(feature = "yandex", feature = "vkid", feature = "github"))]
-pub(crate) fn trim_non_empty(value: Option<&str>) -> Option<String> {
-  value.and_then(|text| {
-    let trimmed = text.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
+pub(crate) fn trim_non_empty(value: Option<String>) -> Option<String> {
+  let mut text = value?;
+  text.truncate(text.trim_end().len());
+  let prefix = text.len() - text.trim_start().len();
+  text.drain(..prefix);
+  (!text.is_empty()).then_some(text)
+}
+
+#[cfg(any(feature = "telegram", feature = "vkid", feature = "github"))]
+pub(crate) fn profile_avatar(value: Option<String>) -> Option<String> {
+  trim_non_empty(value).filter(|text| {
+    Url::parse(text).is_ok_and(|url| {
+      url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
+    })
   })
 }
 
-#[cfg(feature = "telegram")]
-pub(crate) fn trim_owned_non_empty(value: Option<String>) -> Option<String> {
-  value.and_then(|mut text| {
-    let trimmed_len = text.trim().len();
-    if trimmed_len == 0 {
-      return None;
+#[cfg(any(feature = "yandex", feature = "vkid", feature = "telegram"))]
+pub(crate) fn full_name(first: Option<String>, last: Option<String>) -> Option<String> {
+  match (trim_non_empty(first), trim_non_empty(last)) {
+    (Some(mut first), Some(last)) => {
+      first.reserve(last.len().saturating_add(1));
+      first.push(' ');
+      first.push_str(&last);
+      Some(first)
     }
-    if trimmed_len == text.len() {
-      return Some(text);
-    }
-    let trimmed = text.trim().to_owned();
-    text.clear();
-    Some(trimmed)
-  })
+    (first, last) => first.or(last),
+  }
 }
 
 #[cfg(all(

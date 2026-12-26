@@ -12,8 +12,8 @@ use crate::{
   error::{ConfigError, RathError},
   http::{
     AuthUrlParams, build_authorization_url, build_basic_auth_header, decode_oauth_200_error,
-    exchange_token, is_valid_access_token, parse_endpoint, split_scopes, trim_owned_non_empty,
-    validate_client_id, validate_refresh_token, validate_secret,
+    exchange_token, full_name, is_valid_access_token, parse_endpoint, profile_avatar, split_scopes,
+    trim_non_empty, validate_client_id, validate_refresh_token, validate_secret,
   },
   jwks::{HttpJwksFetcher, JwksResolver},
   pkce::Nonce,
@@ -249,12 +249,12 @@ impl TelegramProvider {
       nonce.as_str(),
       require_nonce,
     )?;
-    let name = trim_owned_non_empty(claims.name);
-    let given_name = trim_owned_non_empty(claims.given_name);
-    let family_name = trim_owned_non_empty(claims.family_name);
-    let username = trim_owned_non_empty(claims.preferred_username);
-    let avatar_url = trim_owned_non_empty(claims.picture);
-    let display_name = resolve_display_name(name, given_name, family_name, username.as_deref());
+    let username = trim_non_empty(claims.preferred_username);
+    let avatar_url = profile_avatar(claims.picture);
+    let display_name = trim_non_empty(claims.name)
+      .or_else(|| full_name(claims.given_name, claims.family_name))
+      .or_else(|| username.clone())
+      .unwrap_or_else(|| "Telegram user".to_owned());
 
     Ok(VerifiedIdentity {
       provider: ProviderKind::Telegram,
@@ -265,7 +265,7 @@ impl TelegramProvider {
       avatar_url,
       email: None,
       email_verified: None,
-      phone: trim_owned_non_empty(claims.phone_number),
+      phone: trim_non_empty(claims.phone_number),
       phone_verified: claims.phone_number_verified,
       verified: None,
     })
@@ -291,29 +291,6 @@ fn cow_to_secret(value: Cow<'_, str>) -> SecretString {
   match value {
     Cow::Borrowed(text) => SecretString::from(text),
     Cow::Owned(text) => SecretString::from(text),
-  }
-}
-
-fn resolve_display_name(
-  name: Option<String>,
-  given_name: Option<String>,
-  family_name: Option<String>,
-  username: Option<&str>,
-) -> String {
-  if let Some(full_name) = name {
-    return full_name;
-  }
-
-  match (given_name, family_name) {
-    (Some(mut first), Some(last)) => {
-      first.reserve(1 + last.len());
-      first.push(' ');
-      first.push_str(&last);
-      first
-    }
-    (Some(first), None) => first,
-    (None, Some(last)) => last,
-    (None, None) => username.map_or_else(|| "Telegram user".to_owned(), ToOwned::to_owned),
   }
 }
 

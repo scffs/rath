@@ -2,7 +2,7 @@ use std::{borrow::Cow, time::Duration};
 
 use reqwest::{
   Client, RequestBuilder,
-  header::{HeaderName, HeaderValue},
+  header::{HeaderName, HeaderValue, LINK},
 };
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
@@ -13,9 +13,10 @@ use crate::{
   config::GithubConfig,
   error::RathError,
   http::{
-    AuthUrlParams, build_authorization_url, decode_oauth_200_error, exchange_token,
-    fetch_user_info, is_valid_access_token, parse_endpoint, split_scopes, trim_non_empty,
-    validate_client_id, validate_refresh_token, validate_secret, validate_user_agent,
+    AuthUrlParams, USER_INFO_RESPONSE_MAX_BYTES, build_authorization_url, decode_oauth_200_error,
+    exchange_token, fetch_user_info, is_valid_access_token, parse_endpoint, profile_avatar,
+    read_response_body, split_scopes, trim_non_empty, user_info_response, validate_client_id,
+    validate_refresh_token, validate_secret, validate_user_agent,
   },
   types::{
     AuthorizationRequest, AuthorizationStart, CallbackCode, ExchangeRequest, ExchangeResult,
@@ -39,6 +40,7 @@ pub(crate) struct GithubProvider {
   client_secret: SecretString,
   default_scope: Option<Box<str>>,
   fetch_primary_email: bool,
+  app_permissions: bool,
   pkce_enabled: bool,
   authorization_url: Url,
   token_url: Url,
@@ -59,6 +61,8 @@ impl GithubProvider {
       client,
       client_id: validate_client_id(&config.client_id)?,
       client_secret: validate_secret(&config.client_secret)?,
+      app_permissions: config.scopes.is_none()
+        || default_scope.as_deref() == Some("offline_access"),
       default_scope,
       fetch_primary_email: config.fetch_primary_email,
       pkce_enabled: config.pkce_enabled,
@@ -99,15 +103,7 @@ impl GithubProvider {
       None => self.default_scope.as_deref(),
     };
 
-    // GitHub Apps use installation permissions and omit OAuth scopes.
-    if self.fetch_primary_email
-      && self.default_scope.is_some()
-      && scope.is_none_or(|value| {
-        !value
-          .split_ascii_whitespace()
-          .any(|s| matches!(s, "user:email" | "user"))
-      })
-    {
+    if self.fetch_primary_email && !self.can_read_email(scope.unwrap_or_default()) {
       return Err(RathError::InvalidFlow);
     }
 
@@ -180,32 +176,67 @@ impl GithubProvider {
 
     let token = decode_token_response(&body)?;
     let bearer_header = build_bearer_header(&token.access_token)?;
-    let emails_auth = self.fetch_primary_email.then(|| bearer_header.clone());
-
+    // A user can grant fewer permissions than the application requested.
+    let emails_auth = (self.fetch_primary_email
+      && token
+        .scope
+        .as_deref()
+        .is_none_or(|scope| self.can_read_email(scope)))
+    .then(|| bearer_header.clone());
+    let tokens = into_token_set(token);
+    drop(body);
     let mut identity = fetch_user_info(
       ProviderKind::Github,
       self.get_api(&self.user_info_url, bearer_header),
       parse_profile,
     )
     .await?;
-    if let Some(emails_auth) = emails_auth {
-      let primary_email = fetch_user_info(
-        ProviderKind::Github,
-        self.get_api(&self.user_emails_url, emails_auth),
-        parse_primary_verified_email,
-      )
-      .await?;
-      if let Some(primary) = primary_email {
-        identity.email = Some(primary);
-        identity.email_verified = Some(true);
-      } else {
-        identity.email = None;
-        identity.email_verified = None;
-      }
+    if self.fetch_primary_email {
+      identity.email = match emails_auth {
+        Some(auth) => self
+          .primary_email(&auth)
+          .await
+          .map_err(RathError::after_code_exchange)?,
+        None => None,
+      };
+      identity.email_verified = identity.email.as_ref().map(|_| true);
     }
-
-    let tokens = into_token_set(token);
     Ok(ExchangeResult { identity, tokens })
+  }
+
+  fn can_read_email(&self, scope: &str) -> bool {
+    if self.app_permissions {
+      return matches!(scope, "" | "offline_access");
+    }
+    scope
+      .split([',', ' '])
+      .any(|name| matches!(name, "user:email" | "user"))
+  }
+
+  async fn primary_email(&self, auth: &HeaderValue) -> Result<Option<String>, RathError> {
+    let mut remaining = USER_INFO_RESPONSE_MAX_BYTES;
+    // Keep requests on the configured endpoint, even if a Link URL points elsewhere.
+    for page in 1..=10 {
+      let request = self
+        .get_api(&self.user_emails_url, auth.clone())
+        .query(&[("per_page", 100), ("page", page)]);
+      let response = user_info_response(ProviderKind::Github, request).await?;
+      let next = response
+        .headers()
+        .get_all(LINK)
+        .iter()
+        .filter_map(|header| header.to_str().ok())
+        .any(|value| value.contains(r#"rel="next""#));
+      let body = read_response_body(response, remaining)
+        .await
+        .map_err(|error| error.rath_error())?;
+      let email = parse_primary_verified_email(&body)?;
+      if email.is_some() || !next {
+        return Ok(email);
+      }
+      remaining -= body.len();
+    }
+    Err(RathError::InvalidProviderResponse)
   }
 
   pub(crate) async fn refresh_token(
@@ -215,6 +246,13 @@ impl GithubProvider {
     let refresh_token = request.refresh_token.expose_secret();
     if !is_valid_access_token(refresh_token) {
       return Err(RathError::InvalidFlow);
+    }
+
+    if request
+      .scopes
+      .is_some_and(|scopes| scopes.iter().any(|scope| !scope.trim().is_empty()))
+    {
+      return Err(RathError::UnsupportedOperation);
     }
 
     let form = [
@@ -292,31 +330,30 @@ fn into_token_set(token: GithubTokenResponse<'_>) -> TokenSet {
     access_token: SecretString::from(token.access_token),
     token_type: token.token_type.unwrap_or_else(|| "Bearer".to_owned()),
     expires_in: token.expires_in.map(Duration::from_secs),
+    refresh_token_expires_in: token
+      .refresh_token
+      .as_ref()
+      .and(token.refresh_token_expires_in)
+      .map(Duration::from_secs),
     refresh_token: token.refresh_token.map(SecretString::from),
-    refresh_token_expires_in: token.refresh_token_expires_in.map(Duration::from_secs),
     id_token: None,
     scopes: split_scopes(token.scope.as_deref()),
   }
 }
 
 #[derive(Deserialize)]
-struct GithubProfile<'a> {
+struct GithubProfile {
   #[serde(default)]
   id: Option<u64>,
-  #[serde(default, borrow)]
-  login: Option<Cow<'a, str>>,
-  #[serde(default, borrow)]
-  name: Option<Cow<'a, str>>,
-  #[serde(default, borrow)]
-  avatar_url: Option<Cow<'a, str>>,
-  #[serde(default, borrow)]
-  email: Option<Cow<'a, str>>,
+  login: Option<String>,
+  name: Option<String>,
+  avatar_url: Option<String>,
+  email: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct GithubEmail<'a> {
-  #[serde(default, borrow)]
-  email: Option<Cow<'a, str>>,
+struct GithubEmail {
+  email: Option<String>,
   #[serde(default)]
   primary: bool,
   #[serde(default)]
@@ -324,7 +361,7 @@ struct GithubEmail<'a> {
 }
 
 fn parse_profile(encoded: &[u8]) -> Result<VerifiedIdentity, RathError> {
-  let profile: GithubProfile<'_> =
+  let profile: GithubProfile =
     serde_json::from_slice(encoded).map_err(|_| RathError::InvalidProviderResponse)?;
   let Some(id) = profile.id.filter(|&id| id > 0) else {
     if let Some(err) = decode_oauth_200_error(ProviderKind::Github, encoded) {
@@ -332,8 +369,8 @@ fn parse_profile(encoded: &[u8]) -> Result<VerifiedIdentity, RathError> {
     }
     return Err(RathError::InvalidIdentity);
   };
-  let username = trim_non_empty(profile.login.as_deref());
-  let display_name = trim_non_empty(profile.name.as_deref())
+  let username = trim_non_empty(profile.login);
+  let display_name = trim_non_empty(profile.name)
     .or_else(|| username.clone())
     .unwrap_or_else(|| "GitHub".to_owned());
 
@@ -343,8 +380,8 @@ fn parse_profile(encoded: &[u8]) -> Result<VerifiedIdentity, RathError> {
     provider_numeric_id: Some(id),
     display_name,
     username,
-    avatar_url: trim_non_empty(profile.avatar_url.as_deref()),
-    email: trim_non_empty(profile.email.as_deref()),
+    avatar_url: profile_avatar(profile.avatar_url),
+    email: trim_non_empty(profile.email),
     email_verified: None,
     phone: None,
     phone_verified: None,
@@ -353,11 +390,11 @@ fn parse_profile(encoded: &[u8]) -> Result<VerifiedIdentity, RathError> {
 }
 
 fn parse_primary_verified_email(encoded: &[u8]) -> Result<Option<String>, RathError> {
-  let emails: Vec<GithubEmail<'_>> =
+  let emails: Vec<GithubEmail> =
     serde_json::from_slice(encoded).map_err(|_| RathError::InvalidProviderResponse)?;
   Ok(emails.into_iter().find_map(|entry| {
     (entry.primary && entry.verified)
-      .then(|| trim_non_empty(entry.email.as_deref()))
+      .then(|| trim_non_empty(entry.email))
       .flatten()
   }))
 }

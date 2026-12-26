@@ -384,6 +384,33 @@ mod yandex_contracts {
   }
 
   #[test]
+  fn yandex_per_request_scopes_can_promote_optional_permissions() {
+    let auth = Rath::builder()
+      .yandex(
+        YandexConfig::new("ya-id", "secret").with_optional_scopes(["login:email", "login:avatar"]),
+      )
+      .build()
+      .expect("client");
+    for (required, optional) in [
+      ("login:info login:email", Some("login:avatar")),
+      ("login:email login:avatar", None),
+      ("login:emails", Some("login:email login:avatar")),
+    ] {
+      let flow = auth
+        .start_authorization_with(
+          &AuthorizationStart::yandex(),
+          REDIRECT_URI,
+          Some(&[required]),
+          &[],
+        )
+        .expect("scope override");
+      let query = query_map(&flow.url);
+      assert_eq!(query["scope"], required);
+      assert_eq!(query.get("optional_scope").map(String::as_str), optional);
+    }
+  }
+
+  #[test]
   fn yandex_authorization_url_scope_overrides_and_device_id_validation() {
     let auth = Rath::builder()
       .yandex(
@@ -523,6 +550,10 @@ mod yandex_contracts {
     assert_eq!(result.tokens.access_token.expose_secret(), "ya-access-123");
     assert_eq!(result.tokens.token_type, "bearer");
     assert_eq!(result.tokens.expires_in, Some(Duration::from_hours(8760)));
+    assert_eq!(
+      result.tokens.refresh_token_expires_in,
+      result.tokens.expires_in
+    );
     assert_eq!(
       result
         .tokens
@@ -788,7 +819,7 @@ mod yandex_contracts {
       MockResponse::json(
         r#"{"access_token":"new-acc","token_type":"bearer","expires_in":3600,"refresh_token":"new-ref","scope":"login:info"}"#,
       ),
-      MockResponse::json(r#"{"access_token":"basic-acc","refresh_token":""}"#),
+      MockResponse::json(r#"{"access_token":"basic-acc","refresh_token":"","expires_in":300}"#),
       MockResponse::json(r#"{"access_token":"pub-acc"}"#),
     ])
     .await;
@@ -817,6 +848,7 @@ mod yandex_contracts {
       .expect("form refresh");
     assert_eq!(refreshed.access_token.expose_secret(), "new-acc");
     assert_eq!(refreshed.expires_in, Some(Duration::from_hours(1)));
+    assert_eq!(refreshed.refresh_token_expires_in, refreshed.expires_in);
     assert_eq!(
       refreshed
         .refresh_token
@@ -832,6 +864,7 @@ mod yandex_contracts {
       .expect("basic refresh");
     assert_eq!(basic_refreshed.access_token.expose_secret(), "basic-acc");
     assert!(basic_refreshed.refresh_token.is_none());
+    assert_eq!(basic_refreshed.refresh_token_expires_in, None);
 
     let pub_refreshed = pub_auth
       .refresh_token(RefreshTokenRequest::new(ProviderKind::Yandex, &refresh_tok))
@@ -1254,6 +1287,43 @@ mod github_contracts {
   }
 
   #[test]
+  fn github_app_permissions_and_explicit_empty_oauth_scopes_are_distinct() {
+    let config = GithubConfig::new("gh-id", "gh-secret").with_fetch_primary_email(true);
+    let start = AuthorizationStart::github();
+    let oauth = Rath::builder()
+      .github(config.clone().with_scopes([" "]))
+      .build()
+      .expect("client");
+    for scopes in [None, Some(&["read:user"][..])] {
+      assert_eq!(
+        oauth
+          .start_authorization_with(&start, REDIRECT_URI, scopes, &[])
+          .err(),
+        Some(RathError::InvalidFlow)
+      );
+    }
+    for app in [
+      config.clone().without_scopes(),
+      config.with_scopes(["offline_access"]),
+    ] {
+      let auth = Rath::builder().github(app).build().expect("app");
+      auth
+        .start_authorization(&start, REDIRECT_URI)
+        .expect("app permissions");
+      let flow = auth
+        .start_authorization_with(&start, REDIRECT_URI, Some(&["offline_access"]), &[])
+        .expect("expiring app tokens");
+      assert_eq!(query_map(&flow.url)["scope"], "offline_access");
+      assert_eq!(
+        auth
+          .start_authorization_with(&start, REDIRECT_URI, Some(&["read:user"]), &[])
+          .err(),
+        Some(RathError::InvalidFlow)
+      );
+    }
+  }
+
+  #[test]
   fn github_authorization_url_scope_overrides_and_options() {
     let default_auth = Rath::builder()
       .github(GithubConfig::new("gh-id", "gh-secret"))
@@ -1413,9 +1483,9 @@ mod github_contracts {
   async fn github_profile_fallbacks_and_invalid_user_payloads() {
     let server = MockServer::spawn(vec![
       MockResponse::json(r#"{"access_token": "gho_fallback"}"#),
-      MockResponse::json(r#"{"id": 7, "login": "onlylogin", "name": null}"#),
+      MockResponse::json(r#"{"id": 7, "login": "  onlylogin  ", "name": null, "avatar_url":"https://name@cdn.example/avatar"}"#),
       MockResponse::json(r#"{"access_token": "gho_default"}"#),
-      MockResponse::json(r#"{"id": 8}"#),
+      MockResponse::json(r#"{"id": 8,"avatar_url":"no image"}"#),
       MockResponse::json(r#"{"access_token": "gho_zero"}"#),
       MockResponse::json(r#"{"id": 0, "login": "zero"}"#),
       MockResponse::json(r#"{"access_token": "gho_err"}"#),
@@ -1442,6 +1512,7 @@ mod github_contracts {
       .await
       .expect("login fallback");
     assert_eq!(login_fallback.identity.display_name, "onlylogin");
+    assert_eq!(login_fallback.identity.avatar_url, None);
     assert_eq!(login_fallback.tokens.token_type, "Bearer");
 
     let provider_fallback = auth
@@ -1454,6 +1525,7 @@ mod github_contracts {
       .await
       .expect("provider fallback");
     assert_eq!(provider_fallback.identity.display_name, "GitHub");
+    assert_eq!(provider_fallback.identity.avatar_url, None);
 
     for expected in [
       RathError::InvalidIdentity,
@@ -1478,6 +1550,159 @@ mod github_contracts {
     }
 
     let _ = server.finish().await;
+  }
+
+  #[tokio::test]
+  async fn github_respects_reduced_grants_and_app_permissions() {
+    for (config, grant, expected) in [
+      (
+        GithubConfig::new("id", "secret").with_scopes(["user:email"]),
+        "read:user",
+        None,
+      ),
+      (
+        GithubConfig::new("id", "secret").with_scopes(["user"]),
+        "",
+        None,
+      ),
+      (
+        GithubConfig::new("id", "secret").without_scopes(),
+        "",
+        Some("app@example.com"),
+      ),
+      (
+        GithubConfig::new("id", "secret").with_scopes(["offline_access"]),
+        "",
+        Some("app@example.com"),
+      ),
+      (
+        GithubConfig::new("id", "secret").with_scopes(["user"]),
+        "user",
+        Some("app@example.com"),
+      ),
+    ] {
+      let mut responses = vec![
+        MockResponse::json(format!(r#"{{"access_token":"token","scope":"{grant}"}}"#)),
+        MockResponse::json(r#"{"id":42,"email":"public@example.com"}"#),
+      ];
+      if expected.is_some() {
+        responses.push(MockResponse::json(
+          r#"[{"email":"app@example.com","primary":true,"verified":true}]"#,
+        ));
+      }
+      let server = MockServer::spawn(responses).await;
+      let auth = Rath::builder()
+        .github(
+          config
+            .with_fetch_primary_email(true)
+            .with_enterprise_base_url(&server.base_url),
+        )
+        .build()
+        .expect("build");
+      let callback = CallbackCode::Github { code: "c".into() };
+      let result = auth
+        .exchange(ExchangeRequest::new(
+          &callback,
+          REDIRECT_URI,
+          &CsrfState::generate(),
+          PkcePair::generate().verifier(),
+        ))
+        .await
+        .expect("profile remains available");
+      assert_eq!(result.identity.email.as_deref(), expected);
+      assert_eq!(result.identity.email_verified, expected.map(|_| true));
+      assert_eq!(
+        server.finish().await.len(),
+        if expected.is_some() { 3 } else { 2 }
+      );
+    }
+  }
+
+  #[tokio::test]
+  async fn github_looks_for_a_verified_primary_email_on_subsequent_pages() {
+    let server = MockServer::spawn(vec![
+      MockResponse::json(GITHUB_FULL_TOKEN_JSON),
+      MockResponse::json(GITHUB_33_FIELD_USER_JSON),
+      MockResponse::json(format!(r#"[{{"email":"secondary@example.com","verified":true}}{}]"#, " ".repeat(4096)))
+        .with_header("Link", r#"<https://other.invalid/private?page=2>; rel="next", <https://other.invalid/private?page=3>; rel="last""#),
+      MockResponse::json(r#"[{"email":"primary@example.com","primary":true,"verified":true}]"#)
+        .with_header("Link", r#"<https://other.invalid/private?page=3>; rel="next""#),
+    ]).await;
+    let auth = Rath::builder()
+      .github(
+        GithubConfig::new("id", "secret")
+          .with_fetch_primary_email(true)
+          .with_scopes(["user:email"])
+          .with_enterprise_base_url(&server.base_url),
+      )
+      .build()
+      .expect("build");
+    let callback = CallbackCode::Github { code: "c".into() };
+    let result = auth
+      .exchange(ExchangeRequest::new(
+        &callback,
+        REDIRECT_URI,
+        &CsrfState::generate(),
+        PkcePair::generate().verifier(),
+      ))
+      .await
+      .expect("second page");
+    assert_eq!(
+      result.identity.email.as_deref(),
+      Some("primary@example.com")
+    );
+    assert_eq!(result.identity.email_verified, Some(true));
+    let requests = server.finish().await;
+    assert_eq!(
+      requests[3].target,
+      "/api/v3/user/emails?per_page=100&page=2"
+    );
+    assert_eq!(
+      requests[3].header("authorization"),
+      Some("Bearer ghu_access123")
+    );
+  }
+
+  #[tokio::test]
+  async fn github_email_pages_share_a_byte_limit_and_report_late_outages() {
+    let next = r#"<https://api.github.com/user/emails?page=2>; rel="next""#;
+    let page = format!("[{}]", " ".repeat(70_000));
+    let server = MockServer::spawn(vec![
+      MockResponse::json(GITHUB_FULL_TOKEN_JSON),
+      MockResponse::json(GITHUB_33_FIELD_USER_JSON),
+      MockResponse::json(&page).with_header("Link", next),
+      MockResponse::json(&page),
+      MockResponse::json(GITHUB_FULL_TOKEN_JSON),
+      MockResponse::json(GITHUB_33_FIELD_USER_JSON),
+      MockResponse::json("[]").with_header("Link", next),
+      MockResponse::status_json("408 Request Timeout", ""),
+    ])
+    .await;
+    let auth = Rath::builder()
+      .github(
+        GithubConfig::new("id", "secret")
+          .with_fetch_primary_email(true)
+          .with_scopes(["user:email"])
+          .with_enterprise_base_url(&server.base_url),
+      )
+      .build()
+      .expect("build");
+    for expected in [
+      RathError::InvalidProviderResponse,
+      RathError::AuthorizationRestartRequired,
+    ] {
+      let callback = CallbackCode::Github { code: "c".into() };
+      let result = auth
+        .exchange(ExchangeRequest::new(
+          &callback,
+          REDIRECT_URI,
+          &CsrfState::generate(),
+          PkcePair::generate().verifier(),
+        ))
+        .await;
+      assert_eq!(result.err(), Some(expected));
+    }
+    assert_eq!(server.finish().await.len(), 8);
   }
 
   #[tokio::test]
@@ -1576,7 +1801,7 @@ mod github_contracts {
 
     let captured = server.finish().await;
     assert_eq!(captured[2].method, "GET");
-    assert_eq!(captured[2].target, "/user/emails");
+    assert_eq!(captured[2].target, "/user/emails?per_page=100&page=1");
     assert_eq!(captured[2].header("authorization"), Some("Bearer tok-1"));
     assert_eq!(captured[2].header("user-agent"), Some("email-agent/2.0"));
     assert_eq!(
@@ -1702,13 +1927,25 @@ mod github_contracts {
           "scope": ""
         }"#,
       ),
-      MockResponse::json(r#"{"access_token": "ghu_no_ref", "refresh_token": ""}"#),
+      MockResponse::json(
+        r#"{"access_token": "ghu_no_ref", "refresh_token": "", "refresh_token_expires_in": 600}"#,
+      ),
       MockResponse::json(r#"{"error": "bad_refresh_token"}"#),
     ])
     .await;
 
     let auth = github_client_for(&server);
     let old_refresh = SecretString::from("ghr_old_1".to_owned());
+
+    assert_eq!(
+      auth
+        .refresh_token(
+          RefreshTokenRequest::new(ProviderKind::Github, &old_refresh).with_scopes(&["gist"])
+        )
+        .await
+        .err(),
+      Some(RathError::UnsupportedOperation)
+    );
 
     let rotated = auth
       .refresh_token(RefreshTokenRequest::new(ProviderKind::Github, &old_refresh))
@@ -1734,6 +1971,7 @@ mod github_contracts {
       .await
       .expect("empty refresh normalized to None");
     assert!(no_ref.refresh_token.is_none());
+    assert_eq!(no_ref.refresh_token_expires_in, None);
 
     assert_eq!(
       auth
@@ -1835,7 +2073,10 @@ mod github_contracts {
     assert_eq!(captured[0].header("user-agent"), Some("rath"));
     assert!(!captured[0].form_params().contains_key("code_verifier"));
     assert_eq!(captured[1].target, "/api/v3/user");
-    assert_eq!(captured[2].target, "/api/v3/user/emails");
+    assert_eq!(
+      captured[2].target,
+      "/api/v3/user/emails?per_page=100&page=1"
+    );
 
     for bad_ua in ["bad\r\nagent", "агент"] {
       assert_eq!(

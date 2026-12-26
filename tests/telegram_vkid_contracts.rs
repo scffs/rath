@@ -694,6 +694,7 @@ mod telegram_contracts {
       let mut claims = json!({
         "iss": "https://oauth.telegram.org",
         "sub": "u-fallback",
+        "picture": "http://cdn.example/portrait.jpg",
         "aud": "tg-bot-client",
         "exp": now + 300,
         "iat": now,
@@ -710,6 +711,7 @@ mod telegram_contracts {
         .await
         .expect("fallback token verifies");
       assert_eq!(id.display_name, expected_name);
+      assert_eq!(id.avatar_url, None);
     }
   }
 
@@ -1371,7 +1373,7 @@ mod vkid_contracts {
 
     let (addr, _, server) = spawn_sequential_server(vec![
       json_response("200 OK", &ok_token),
-      json_response("200 OK", r#"{"user":{"user_id":55,"first_name":"Elena"}}"#),
+      json_response("200 OK", r#"{"user":{"user_id":55,"first_name":"Elena","avatar":"https://name@cdn.example/avatar"}}"#),
       json_response("200 OK", &ok_token),
       json_response(
         "200 OK",
@@ -1405,15 +1407,9 @@ mod vkid_contracts {
     };
     let req = || ExchangeRequest::new(&cb, "https://app.example/cb", &state, pkce.verifier());
 
-    assert_eq!(
-      auth
-        .exchange(req())
-        .await
-        .expect("first_name")
-        .identity
-        .display_name,
-      "Elena"
-    );
+    let first = auth.exchange(req()).await.expect("first_name").identity;
+    assert_eq!(first.display_name, "Elena");
+    assert_eq!(first.avatar_url, None);
     assert_eq!(
       auth
         .exchange(req())

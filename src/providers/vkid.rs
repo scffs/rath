@@ -11,8 +11,8 @@ use crate::{
   error::RathError,
   http::{
     AuthUrlParams, ResponseBody, build_authorization_url, decode_oauth_200_error, exchange_token,
-    fetch_user_info, is_valid_access_token, parse_endpoint, split_scopes, trim_non_empty,
-    validate_client_id, validate_refresh_token, validate_secret,
+    fetch_user_info, full_name, is_valid_access_token, parse_endpoint, profile_avatar,
+    split_scopes, trim_non_empty, validate_client_id, validate_refresh_token, validate_secret,
   },
   types::{
     AuthorizationRequest, AuthorizationStart, CallbackCode, ExchangeRequest, ExchangeResult,
@@ -516,16 +516,11 @@ struct VkIdUserInfoEnvelope<'a> {
 struct VkIdUser<'a> {
   #[serde(default, borrow)]
   user_id: Option<VkIdUserId<'a>>,
-  #[serde(default, borrow)]
-  first_name: Option<Cow<'a, str>>,
-  #[serde(default, borrow)]
-  last_name: Option<Cow<'a, str>>,
-  #[serde(default, borrow)]
-  avatar: Option<Cow<'a, str>>,
-  #[serde(default, borrow)]
-  email: Option<Cow<'a, str>>,
-  #[serde(default, borrow)]
-  phone: Option<Cow<'a, str>>,
+  first_name: Option<String>,
+  last_name: Option<String>,
+  avatar: Option<String>,
+  email: Option<String>,
+  phone: Option<String>,
   #[serde(default)]
   verified: Option<bool>,
 }
@@ -561,28 +556,8 @@ fn parse_user_info(
     }
   }
 
-  let first = user
-    .first_name
-    .as_deref()
-    .map(str::trim)
-    .filter(|s| !s.is_empty());
-  let last = user
-    .last_name
-    .as_deref()
-    .map(str::trim)
-    .filter(|s| !s.is_empty());
-  let display_name = match (first, last) {
-    (Some(f), Some(l)) => {
-      let mut out = String::with_capacity(f.len() + 1 + l.len());
-      out.push_str(f);
-      out.push(' ');
-      out.push_str(l);
-      out
-    }
-    (Some(f), None) => f.to_owned(),
-    (None, Some(l)) => l.to_owned(),
-    (None, None) => "VK ID".to_owned(),
-  };
+  let display_name =
+    full_name(user.first_name, user.last_name).unwrap_or_else(|| "VK ID".to_owned());
 
   Ok(VerifiedIdentity {
     provider: ProviderKind::VkId,
@@ -590,10 +565,10 @@ fn parse_user_info(
     provider_numeric_id: Some(expected_user_id),
     display_name,
     username: None,
-    avatar_url: trim_non_empty(user.avatar.as_deref()),
-    email: trim_non_empty(user.email.as_deref()),
+    avatar_url: profile_avatar(user.avatar),
+    email: trim_non_empty(user.email),
     email_verified: None,
-    phone: trim_non_empty(user.phone.as_deref()),
+    phone: trim_non_empty(user.phone),
     phone_verified: None,
     verified: user.verified,
   })
