@@ -115,12 +115,21 @@ impl YandexProvider {
       None => self.default_scope.as_deref(),
     };
 
+    let required = scope.unwrap_or_default();
+    for &(key, value) in request.extra_params {
+      if key == "optional_scope"
+        && (self.optional_scope.is_some() || scopes_overlap(value, required))
+      {
+        return Err(RathError::InvalidFlow);
+      }
+    }
+
     let mut fixed = [("", ""); 5];
     let mut fixed_len = 0;
     let optional = self
       .optional_scope
       .as_deref()
-      .map(|value| optional_permissions(value, scope.unwrap_or_default()));
+      .map(|value| optional_permissions(value, required));
     if let Some(opt_scope) = optional.as_deref().filter(|value| !value.is_empty()) {
       fixed[fixed_len] = ("optional_scope", opt_scope);
       fixed_len += 1;
@@ -449,16 +458,23 @@ fn build_yandex_avatar_url(avatar_id: &str) -> String {
   url
 }
 
+fn scopes_overlap(optional: &str, required: &str) -> bool {
+  optional
+    .split_ascii_whitespace()
+    .any(|name| required.split_ascii_whitespace().any(|scope| scope == name))
+}
+
 // Yandex treats an overlapping permission as optional. A per-request
 // promotion therefore has to remove it from the optional list as well.
 fn optional_permissions<'a>(optional: &'a str, required: &str) -> Cow<'a, str> {
-  let is_required = |name| required.split_ascii_whitespace().any(|scope| scope == name);
-  if !optional.split_ascii_whitespace().any(is_required) {
+  if !scopes_overlap(optional, required) {
     return Cow::Borrowed(optional);
   }
-  let remaining = optional
-    .split_ascii_whitespace()
-    .filter(|name| !is_required(*name));
+  let remaining = optional.split_ascii_whitespace().filter(|name| {
+    !required
+      .split_ascii_whitespace()
+      .any(|scope| scope == *name)
+  });
   let mut result = String::with_capacity(optional.len());
   for name in remaining {
     if !result.is_empty() {

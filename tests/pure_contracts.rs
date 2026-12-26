@@ -419,6 +419,8 @@ fn oauth_error_codes_round_trip_every_variant() {
     "application_suspended",
     "basic_auth_required",
     "malformed_authorization",
+    "Basic auth required",
+    "Malformed Authorization header",
     "vendor_custom_error",
   ] {
     let code = OAuthErrorCode::from_wire(wire);

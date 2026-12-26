@@ -391,6 +391,17 @@ mod yandex_contracts {
       )
       .build()
       .expect("client");
+    assert_eq!(
+      auth
+        .start_authorization_with(
+          &AuthorizationStart::yandex(),
+          REDIRECT_URI,
+          Some(&["login:email", "login:avatar"]),
+          &[("optional_scope", "login:email")],
+        )
+        .err(),
+      Some(RathError::InvalidFlow)
+    );
     for (required, optional) in [
       ("login:info login:email", Some("login:avatar")),
       ("login:email login:avatar", None),
@@ -407,6 +418,29 @@ mod yandex_contracts {
       let query = query_map(&flow.url);
       assert_eq!(query["scope"], required);
       assert_eq!(query.get("optional_scope").map(String::as_str), optional);
+    }
+  }
+
+  #[test]
+  fn yandex_extra_optional_scope_must_be_disjoint_from_required_scopes() {
+    let auth = Rath::builder()
+      .yandex(YandexConfig::new("ya-id", "secret"))
+      .build()
+      .expect("client");
+    for (extra, expected) in [
+      ("login:avatar login:email", Err(RathError::InvalidFlow)),
+      ("login:avatar", Ok("login:avatar".to_owned())),
+    ] {
+      let result = auth.start_authorization_with(
+        &AuthorizationStart::yandex(),
+        REDIRECT_URI,
+        Some(&["login:email"]),
+        &[("optional_scope", extra)],
+      );
+      assert_eq!(
+        result.map(|flow| query_map(&flow.url)["optional_scope"].clone()),
+        expected
+      );
     }
   }
 
@@ -983,6 +1017,8 @@ mod yandex_contracts {
         "400 Bad Request",
         r#"{"error":"Malformed Authorization header"}"#,
       ),
+      MockResponse::status_json("400 Bad Request", r#"{"error":"basic_auth_required"}"#),
+      MockResponse::status_json("400 Bad Request", r#"{"error":"malformed_authorization"}"#),
       MockResponse::json(r#"{"error":"invalid_scope"}"#),
       MockResponse::status_json("400 Bad Request", r#"{"error":"invalid_grant"}"#),
       MockResponse::json(r#"{"error":"access_denied","error_description":"Nope"}"#),
@@ -1040,6 +1076,8 @@ mod yandex_contracts {
     };
     let request = ExchangeRequest::new(&cb, REDIRECT_URI, &state, pkce.verifier());
     for expected in [
+      RathError::InvalidConfig(ConfigError::ClientRejected),
+      RathError::InvalidConfig(ConfigError::ClientRejected),
       RathError::InvalidConfig(ConfigError::ClientRejected),
       RathError::InvalidConfig(ConfigError::ClientRejected),
       RathError::InvalidConfig(ConfigError::ClientRejected),
@@ -1314,6 +1352,14 @@ mod github_contracts {
         .start_authorization_with(&start, REDIRECT_URI, Some(&["offline_access"]), &[])
         .expect("expiring app tokens");
       assert_eq!(query_map(&flow.url)["scope"], "offline_access");
+      auth
+        .start_authorization_with(
+          &start,
+          REDIRECT_URI,
+          Some(&["offline_access", "user:email"]),
+          &[],
+        )
+        .expect("an explicit email grant works with either default");
       assert_eq!(
         auth
           .start_authorization_with(&start, REDIRECT_URI, Some(&["read:user"]), &[])
@@ -1486,6 +1532,8 @@ mod github_contracts {
       MockResponse::json(r#"{"id": 7, "login": "  onlylogin  ", "name": null, "avatar_url":"https://name@cdn.example/avatar"}"#),
       MockResponse::json(r#"{"access_token": "gho_default"}"#),
       MockResponse::json(r#"{"id": 8,"avatar_url":"no image"}"#),
+      MockResponse::json(r#"{"access_token":"partial"}"#),
+      MockResponse::status_json("206 Partial Content", r#"{"id":999}"#),
       MockResponse::json(r#"{"access_token": "gho_zero"}"#),
       MockResponse::json(r#"{"id": 0, "login": "zero"}"#),
       MockResponse::json(r#"{"access_token": "gho_err"}"#),
@@ -1528,6 +1576,7 @@ mod github_contracts {
     assert_eq!(provider_fallback.identity.avatar_url, None);
 
     for expected in [
+      RathError::InvalidProviderResponse,
       RathError::InvalidIdentity,
       RathError::ProviderRejected {
         code: Some(OAuthErrorCode::InvalidToken),
@@ -1573,6 +1622,16 @@ mod github_contracts {
       (
         GithubConfig::new("id", "secret").with_scopes(["offline_access"]),
         "",
+        Some("app@example.com"),
+      ),
+      (
+        GithubConfig::new("id", "secret").with_scopes(["offline_access"]),
+        "user:email,read:user",
+        Some("app@example.com"),
+      ),
+      (
+        GithubConfig::new("id", "secret").with_scopes(["user:email"]),
+        r"read:user\tuser:email",
         Some("app@example.com"),
       ),
       (

@@ -75,8 +75,8 @@ impl OAuthErrorCode {
       "redirect_uri_mismatch" => Self::RedirectUriMismatch,
       "unverified_user_email" => Self::UnverifiedUserEmail,
       "application_suspended" => Self::ApplicationSuspended,
-      "basic_auth_required" | "Basic auth required" => Self::BasicAuthRequired,
-      "malformed_authorization" | "Malformed Authorization header" => Self::MalformedAuthorization,
+      "basic_auth_required" => Self::BasicAuthRequired,
+      "malformed_authorization" => Self::MalformedAuthorization,
       other => Self::Other(other.to_owned()),
     }
   }

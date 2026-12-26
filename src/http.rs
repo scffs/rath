@@ -405,6 +405,24 @@ struct OAuthErrorPayload {
   feature = "vkid",
   feature = "github"
 ))]
+impl OAuthErrorPayload {
+  fn code(&self, kind: ProviderKind) -> OAuthErrorCode {
+    match (kind, self.error.as_str()) {
+      (ProviderKind::Yandex, "Basic auth required") => OAuthErrorCode::BasicAuthRequired,
+      (ProviderKind::Yandex, "Malformed Authorization header") => {
+        OAuthErrorCode::MalformedAuthorization
+      }
+      (_, other) => OAuthErrorCode::from_wire(other),
+    }
+  }
+}
+
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
 pub(crate) fn classify_oauth_error(
   code: &OAuthErrorCode,
   description: Option<String>,
@@ -464,7 +482,7 @@ pub(crate) fn decode_oauth_200_error(kind: ProviderKind, encoded: &[u8]) -> Opti
   if payload.error.is_empty() {
     return None;
   }
-  let code = OAuthErrorCode::from_wire(&payload.error);
+  let code = payload.code(kind);
   warn!(
     provider = kind.as_str(),
     oauth_error = code.as_str(),
@@ -496,11 +514,11 @@ pub(crate) fn is_unavailable(status: StatusCode, headers: &HeaderMap) -> bool {
   feature = "vkid",
   feature = "github"
 ))]
-fn map_error_status(status: StatusCode, encoded: &[u8]) -> RathError {
+fn map_error_status(kind: ProviderKind, status: StatusCode, encoded: &[u8]) -> RathError {
   if let Ok(payload) = serde_json::from_slice::<OAuthErrorPayload>(encoded)
     && !payload.error.is_empty()
   {
-    let code = OAuthErrorCode::from_wire(&payload.error);
+    let code = payload.code(kind);
     return classify_oauth_error(&code, payload.error_description, Some(status.as_u16()));
   }
 
@@ -554,7 +572,7 @@ pub(crate) async fn exchange_token(
         error.rath_error()
       })?;
 
-    return Err(map_error_status(status, &body));
+    return Err(map_error_status(kind, status, &body));
   }
 
   // An accepted (202) or partial response cannot confirm token issuance or revocation.
@@ -636,7 +654,7 @@ pub(crate) async fn user_info_response(
     if let Ok(payload) = serde_json::from_slice::<OAuthErrorPayload>(&body)
       && !payload.error.is_empty()
     {
-      let code = OAuthErrorCode::from_wire(&payload.error);
+      let code = payload.code(kind);
       return Err(classify_oauth_error(
         &code,
         payload.error_description,
@@ -775,16 +793,22 @@ pub(crate) fn append_response_chunk(
   feature = "vkid",
   feature = "github"
 ))]
-pub(crate) fn split_scopes(scope: Option<&str>) -> Vec<String> {
+pub(crate) fn scope_names(scope: &str) -> impl Iterator<Item = &str> {
   scope
-    .map(|raw| {
-      raw
-        .split(|ch: char| ch.is_ascii_whitespace() || ch == ',')
-        .filter(|part| !part.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
-    })
-    .unwrap_or_default()
+    .split(|ch: char| ch.is_ascii_whitespace() || ch == ',')
+    .filter(|part| !part.is_empty())
+}
+
+#[cfg(any(
+  feature = "telegram",
+  feature = "yandex",
+  feature = "vkid",
+  feature = "github"
+))]
+pub(crate) fn split_scopes(scope: Option<&str>) -> Vec<String> {
+  scope_names(scope.unwrap_or_default())
+    .map(ToOwned::to_owned)
+    .collect()
 }
 
 #[cfg(any(
@@ -926,14 +950,14 @@ mod tests {
     assert!(is_unavailable(StatusCode::FORBIDDEN, &headers));
 
     assert_eq!(
-      map_error_status(StatusCode::BAD_REQUEST, b"not-json"),
+      map_error_status(ProviderKind::Github, StatusCode::BAD_REQUEST, b"not-json"),
       RathError::ProviderRejected {
         code: None,
         status: Some(400),
       }
     );
     assert_eq!(
-      map_error_status(StatusCode::MOVED_PERMANENTLY, b"{}"),
+      map_error_status(ProviderKind::Github, StatusCode::MOVED_PERMANENTLY, b"{}"),
       RathError::ProviderUnavailable
     );
     assert_eq!(

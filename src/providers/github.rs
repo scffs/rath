@@ -15,8 +15,8 @@ use crate::{
   http::{
     AuthUrlParams, USER_INFO_RESPONSE_MAX_BYTES, build_authorization_url, decode_oauth_200_error,
     exchange_token, fetch_user_info, is_valid_access_token, parse_endpoint, profile_avatar,
-    read_response_body, split_scopes, trim_non_empty, user_info_response, validate_client_id,
-    validate_refresh_token, validate_secret, validate_user_agent,
+    read_response_body, scope_names, split_scopes, trim_non_empty, user_info_response,
+    validate_client_id, validate_refresh_token, validate_secret, validate_user_agent,
   },
   types::{
     AuthorizationRequest, AuthorizationStart, CallbackCode, ExchangeRequest, ExchangeResult,
@@ -205,12 +205,8 @@ impl GithubProvider {
   }
 
   fn can_read_email(&self, scope: &str) -> bool {
-    if self.app_permissions {
-      return matches!(scope, "" | "offline_access");
-    }
-    scope
-      .split([',', ' '])
-      .any(|name| matches!(name, "user:email" | "user"))
+    scope_names(scope).any(|name| matches!(name, "user:email" | "user"))
+      || (self.app_permissions && matches!(scope, "" | "offline_access"))
   }
 
   async fn primary_email(&self, auth: &HeaderValue) -> Result<Option<String>, RathError> {
