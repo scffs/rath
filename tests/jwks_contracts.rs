@@ -320,7 +320,9 @@ async fn single_flight_coalesces_cold_fetch_into_fresh_cache_hit_for_waiters() {
     let resolver = resolver.clone();
     async move { resolver.resolve("k1").await }
   });
-  fetcher.started.notified().await;
+  tokio::time::timeout(Duration::from_secs(3), fetcher.started.notified())
+    .await
+    .expect("cold lookup starts a refresh");
 
   let mut second = std::pin::pin!(resolver.resolve("k1"));
   let mut context = std::task::Context::from_waker(std::task::Waker::noop());
@@ -551,6 +553,41 @@ async fn spawn_raw_jwks_server(
 }
 
 #[tokio::test]
+async fn revalidation_uses_the_original_lifetime_and_the_new_response_age() {
+  let body = jwks_bytes(&["k"]);
+  let (addr, requests, server) = spawn_raw_jwks_server(vec![
+    [
+      format!(
+        "HTTP/1.1 200 OK\r\nCache-Control: max-age=120\r\nAge: 119\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+      ).into_bytes(),
+      body,
+    ].concat(),
+    b"HTTP/1.1 304 Not Modified\r\nAge: 10\r\nConnection: close\r\n\r\n".to_vec(),
+    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+  ]).await;
+  let clock = Arc::new(ManualClock::new(Instant::now()));
+  let fetcher = HttpJwksFetcher::new(
+    reqwest::Client::new(),
+    Url::parse(&format!("http://{addr}/keys")).expect("url"),
+  );
+  let resolver = JwksResolver::with_clock(Arc::new(fetcher), clock.clone());
+
+  resolver.resolve("k").await.expect("initial key");
+  clock.advance(Duration::from_secs(1));
+  resolver.resolve("k").await.expect("revalidation");
+  assert_eq!(requests.lock().expect("requests").len(), 2);
+  clock.advance(Duration::from_secs(109));
+  resolver.resolve("k").await.expect("still fresh");
+  clock.advance(Duration::from_secs(1));
+  assert_eq!(
+    resolver.resolve("k").await.err(),
+    Some(RathError::InvalidProviderResponse)
+  );
+  server.await.expect("server");
+}
+
+#[tokio::test]
 async fn stalled_jwks_download_releases_the_refresh_lock() {
   let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
   let addr = listener.local_addr().expect("address");
@@ -567,7 +604,10 @@ async fn stalled_jwks_download_releases_the_refresh_lock() {
     let resolver = resolver.clone();
     async move { resolver.resolve("key").await }
   });
-  let (_socket, _) = listener.accept().await.expect("accepted");
+  let (_socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+    .await
+    .expect("resolver requests the document")
+    .expect("accepted");
   tokio::time::pause();
   let first = tokio::time::timeout(Duration::from_secs(30), pending)
     .await
@@ -619,7 +659,7 @@ async fn http_jwks_fetcher_handles_conditional_headers_and_status_errors() {
       max_age: Some(d),
       etag: Some(ref tag),
       ..
-    } if d == Duration::from_secs(5) && tag == "\"v1\""
+    } if d == Duration::from_secs(120) && tag == "\"v1\""
   ));
 
   let non_utf8 = fetcher

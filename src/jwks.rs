@@ -55,14 +55,14 @@ pub enum JwksFetch {
   Modified {
     /// Raw JSON bytes of the JWKS document.
     encoded: Vec<u8>,
-    /// Remaining freshness from `Cache-Control: max-age`, adjusted for `Age` when present.
+    /// Freshness lifetime from `Cache-Control: max-age` before subtracting `Age`.
     max_age: Option<Duration>,
     /// Upstream `ETag` header value for subsequent conditional requests.
     etag: Option<String>,
   },
   /// Upstream returned `304 Not Modified` for the supplied `ETag`.
   NotModified {
-    /// Remaining freshness, or `None` to reuse the previously cached lifetime.
+    /// Freshness lifetime, or `None` to reuse the previously cached lifetime.
     max_age: Option<Duration>,
     /// Response `ETag`. A conflicting validator triggers a full download.
     etag: Option<String>,
@@ -84,6 +84,18 @@ pub trait JwksFetcher: Send + Sync {
   /// Fetches the JWKS document, optionally sending `If-None-Match` with `etag`.
   /// Custom transports must bound the wait because concurrent refreshes share this request.
   async fn fetch(&self, etag: Option<String>) -> Result<JwksFetch, JwksFetchError>;
+
+  /// Returns the document and its current age. Transports behind a cache can
+  /// report `Age` here while keeping the original `max_age` for later revalidation.
+  async fn fetch_with_age(
+    &self,
+    etag: Option<String>,
+  ) -> Result<(JwksFetch, Duration), JwksFetchError> {
+    self
+      .fetch(etag)
+      .await
+      .map(|response| (response, Duration::ZERO))
+  }
 }
 
 /// Default HTTP [`JwksFetcher`] backed by a configured `reqwest::Client`.
@@ -99,7 +111,10 @@ impl HttpJwksFetcher {
     Self { client, url }
   }
 
-  async fn fetch_document(&self, etag: Option<String>) -> Result<JwksFetch, JwksFetchError> {
+  async fn fetch_document(
+    &self,
+    etag: Option<String>,
+  ) -> Result<(JwksFetch, Duration), JwksFetchError> {
     let mut request = self.client.get(self.url.clone());
 
     if let Some(etag) = etag {
@@ -117,6 +132,13 @@ impl HttpJwksFetcher {
 
     let status = response.status();
     let max_age = cache_max_age(response.headers());
+    let age = response
+      .headers()
+      .get(header::AGE)
+      .and_then(|value| value.to_str().ok())
+      .and_then(|value| value.trim().parse::<u64>().ok())
+      .map(Duration::from_secs)
+      .unwrap_or_default();
     let etag = response
       .headers()
       .get(header::ETAG)
@@ -124,7 +146,7 @@ impl HttpJwksFetcher {
       .map(ToOwned::to_owned);
 
     if status == StatusCode::NOT_MODIFIED {
-      return Ok(JwksFetch::NotModified { max_age, etag });
+      return Ok((JwksFetch::NotModified { max_age, etag }, age));
     }
 
     if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
@@ -150,17 +172,30 @@ impl HttpJwksFetcher {
       })?
       .to_vec();
 
-    Ok(JwksFetch::Modified {
-      encoded,
-      max_age,
-      etag,
-    })
+    Ok((
+      JwksFetch::Modified {
+        encoded,
+        max_age,
+        etag,
+      },
+      age,
+    ))
   }
 }
 
 #[async_trait]
 impl JwksFetcher for HttpJwksFetcher {
   async fn fetch(&self, etag: Option<String>) -> Result<JwksFetch, JwksFetchError> {
+    self
+      .fetch_with_age(etag)
+      .await
+      .map(|(response, _)| response)
+  }
+
+  async fn fetch_with_age(
+    &self,
+    etag: Option<String>,
+  ) -> Result<(JwksFetch, Duration), JwksFetchError> {
     // Limit the whole download even when the shared client has no timeout.
     tokio::time::timeout(PROVIDER_REQUEST_TIMEOUT, self.fetch_document(etag))
       .await
@@ -274,19 +309,22 @@ impl JwksResolver {
     cache.apply_fetch(key_id, expected_algorithm, fetch, clock_now())
   }
 
-  async fn refresh_document(&self, etag: Option<String>) -> Result<JwksFetch, JwksFetchError> {
-    let response = self.fetcher.fetch(etag.clone()).await?;
+  async fn refresh_document(
+    &self,
+    etag: Option<String>,
+  ) -> Result<(JwksFetch, Duration), JwksFetchError> {
+    let (response, age) = self.fetcher.fetch_with_age(etag.clone()).await?;
     if let JwksFetch::NotModified { etag: returned, .. } = &response {
       let sent = etag.ok_or(JwksFetchError::InvalidResponse)?;
       if returned.as_ref().is_some_and(|tag| tag != &sent) {
         // A different validator cannot confirm the cached document.
-        return match self.fetcher.fetch(None).await? {
-          full @ JwksFetch::Modified { .. } => Ok(full),
-          JwksFetch::NotModified { .. } => Err(JwksFetchError::InvalidResponse),
+        return match self.fetcher.fetch_with_age(None).await? {
+          full @ (JwksFetch::Modified { .. }, _) => Ok(full),
+          (JwksFetch::NotModified { .. }, _) => Err(JwksFetchError::InvalidResponse),
         };
       }
     }
-    Ok(response)
+    Ok((response, age))
   }
 }
 
@@ -400,16 +438,19 @@ impl JwksCache {
     &mut self,
     key_id: &str,
     expected_algorithm: Option<Algorithm>,
-    fetch: Result<JwksFetch, JwksFetchError>,
+    fetch: Result<(JwksFetch, Duration), JwksFetchError>,
     completed_at: Instant,
   ) -> Result<Arc<DecodingKey>, RathError> {
     self.generation = self.generation.wrapping_add(1);
     match fetch {
-      Ok(JwksFetch::Modified {
-        encoded,
-        max_age,
-        etag,
-      }) => {
+      Ok((
+        JwksFetch::Modified {
+          encoded,
+          max_age,
+          etag,
+        },
+        age,
+      )) => {
         let parsed = match parse_jwks(&encoded) {
           Ok(parsed) => parsed,
           Err(error) => {
@@ -421,12 +462,12 @@ impl JwksCache {
         self.keys = parsed.valid_keys;
         self.rejected_keys = parsed.rejected_keys;
         self.etag = etag;
-        self.record_refresh_success(completed_at, max_age.unwrap_or(DEFAULT_JWKS_TTL));
+        self.record_refresh_success(completed_at, max_age.unwrap_or(DEFAULT_JWKS_TTL), age);
         self.lookup_key(key_id, expected_algorithm)
       }
 
-      Ok(JwksFetch::NotModified { max_age, .. }) => {
-        self.record_refresh_success(completed_at, max_age.unwrap_or(self.ttl));
+      Ok((JwksFetch::NotModified { max_age, .. }, age)) => {
+        self.record_refresh_success(completed_at, max_age.unwrap_or(self.ttl), age);
         self.lookup_key(key_id, expected_algorithm)
       }
 
@@ -453,17 +494,18 @@ impl JwksCache {
     self.refresh_retry_after = Some(now + JWKS_REFRESH_FAILURE_BACKOFF);
   }
 
-  fn record_refresh_success(&mut self, now: Instant, ttl: Duration) {
-    self.ttl = ttl.min(MAX_JWKS_TTL);
-    self.fresh_until = Some(now + self.ttl);
-    self.stale_until = Some(now + self.ttl + LAST_KNOWN_GOOD_TTL);
+  fn record_refresh_success(&mut self, now: Instant, ttl: Duration, age: Duration) {
+    self.ttl = ttl;
+    let fresh_until = now + ttl.saturating_sub(age).min(MAX_JWKS_TTL);
+    self.fresh_until = Some(fresh_until);
+    self.stale_until = Some(fresh_until + LAST_KNOWN_GOOD_TTL);
     self.refresh_error = None;
     self.refresh_retry_after = None;
   }
 }
 
 fn cache_max_age(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
-  let max_age = headers
+  headers
     .get_all(header::CACHE_CONTROL)
     .iter()
     .filter_map(|field| field.to_str().ok())
@@ -475,13 +517,8 @@ fn cache_max_age(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
       }
       value.trim().trim_matches('"').parse::<u64>().ok()
     })
-    .min()?;
-  let age = headers
-    .get(header::AGE)
-    .and_then(|value| value.to_str().ok())
-    .and_then(|value| value.trim().parse::<u64>().ok())
-    .unwrap_or_default();
-  Some(Duration::from_secs(max_age.saturating_sub(age)))
+    .min()
+    .map(Duration::from_secs)
 }
 
 const fn is_supported_algorithm(algorithm: Algorithm) -> bool {
