@@ -1,10 +1,4 @@
 use std::ops::Deref;
-#[cfg(any(
-  feature = "telegram",
-  feature = "yandex",
-  feature = "vkid",
-  feature = "github"
-))]
 use std::time::Duration;
 
 #[cfg(any(feature = "telegram", feature = "yandex"))]
@@ -78,13 +72,7 @@ const PROVIDER_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
   feature = "github"
 ))]
 const PROVIDER_READ_TIMEOUT: Duration = Duration::from_secs(10);
-#[cfg(any(
-  feature = "telegram",
-  feature = "yandex",
-  feature = "vkid",
-  feature = "github"
-))]
-const PROVIDER_REQUEST_TIMEOUT: Duration = Duration::from_secs(14);
+pub(crate) const PROVIDER_REQUEST_TIMEOUT: Duration = Duration::from_secs(14);
 #[cfg(any(
   feature = "telegram",
   feature = "yandex",

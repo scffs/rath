@@ -115,6 +115,7 @@ impl RathBuilder {
 
   /// Reuses a caller-supplied [`reqwest::Client`] for direct (non-proxied) provider requests.
   ///
+  /// Configure the supplied client with redirects disabled and a total request timeout.
   /// Providers configured with a `proxy_url` still build an isolated proxied client.
   #[must_use]
   pub fn http_client(mut self, client: reqwest::Client) -> Self {

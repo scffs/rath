@@ -56,16 +56,12 @@ fn jwks_bytes(kids: &[&str]) -> Vec<u8> {
 
 struct ManualClock {
   now: StdMutex<Instant>,
-  reads: AtomicUsize,
-  read_notify: Notify,
 }
 
 impl ManualClock {
   fn new(start: Instant) -> Self {
     Self {
       now: StdMutex::new(start),
-      reads: AtomicUsize::new(0),
-      read_notify: Notify::new(),
     }
   }
 
@@ -77,28 +73,11 @@ impl ManualClock {
     let mut guard = self.now.lock().expect("clock lock");
     *guard += delta;
   }
-
-  fn reads(&self) -> usize {
-    self.reads.load(Ordering::SeqCst)
-  }
-
-  async fn wait_for_reads(&self, expected: usize) {
-    loop {
-      let notified = self.read_notify.notified();
-      if self.reads() >= expected {
-        return;
-      }
-      notified.await;
-    }
-  }
 }
 
 impl MonotonicClock for ManualClock {
   fn now(&self) -> Instant {
-    let value = *self.now.lock().expect("clock lock");
-    self.reads.fetch_add(1, Ordering::SeqCst);
-    self.read_notify.notify_one();
-    value
+    *self.now.lock().expect("clock lock")
   }
 }
 
@@ -246,7 +225,7 @@ async fn default_ttl_and_max_age_clamping_bound_cache_freshness() {
 }
 
 #[tokio::test]
-async fn etag_revalidation_preserves_and_replaces_etags_and_rejects_cold_304() {
+async fn etag_revalidation_refetches_on_mismatch_and_preserves_omitted_ttl() {
   let t0 = Instant::now();
   let clock = Arc::new(ManualClock::new(t0));
   let fetcher = Arc::new(ScriptedFetcher::new(vec![
@@ -255,18 +234,23 @@ async fn etag_revalidation_preserves_and_replaces_etags_and_rejects_cold_304() {
       max_age: Some(Duration::from_secs(10)),
       etag: Some("\"v1\"".into()),
     }),
-    // 304 with replacement ETag updates stored ETag
+    // A conflicting 304 must trigger one unconditional download.
     Ok(JwksFetch::NotModified {
+      max_age: Some(Duration::from_secs(60)),
+      etag: Some("\"v2\"".into()),
+    }),
+    Ok(JwksFetch::Modified {
+      encoded: jwks_bytes(&["k2"]),
       max_age: Some(Duration::from_secs(20)),
       etag: Some("\"v2\"".into()),
     }),
     // 304 with etag: None keeps previous "v2"
     Ok(JwksFetch::NotModified {
-      max_age: Some(Duration::from_secs(10)),
+      max_age: None,
       etag: None,
     }),
     Ok(JwksFetch::Modified {
-      encoded: jwks_bytes(&["k1"]),
+      encoded: jwks_bytes(&["k2"]),
       max_age: Some(Duration::from_secs(60)),
       etag: Some("\"v3\"".into()),
     }),
@@ -276,30 +260,31 @@ async fn etag_revalidation_preserves_and_replaces_etags_and_rejects_cold_304() {
   resolver.resolve("k1").await.expect("cold fetch");
   clock.advance(Duration::from_secs(10));
   resolver
-    .resolve("k1")
+    .resolve("k2")
     .await
-    .expect("304 with replacement etag");
-
-  // Still fresh within 20s TTL from 304
-  clock.advance(Duration::from_secs(19));
-  resolver.resolve("k1").await.expect("304 ttl hit");
-  assert_eq!(fetcher.call_count(), 2);
-
-  clock.advance(Duration::from_secs(1));
-  resolver.resolve("k1").await.expect("304 without etag");
-  clock.advance(Duration::from_secs(10));
+    .expect("reload after mismatched validator");
+  clock.advance(Duration::from_secs(20));
   resolver
-    .resolve("k1")
+    .resolve("k2")
     .await
-    .expect("subsequent request still sends v2");
+    .expect("304 without ttl or etag");
+  clock.advance(Duration::from_secs(19));
+  resolver
+    .resolve("k2")
+    .await
+    .expect("previous ttl still applies");
+  assert_eq!(fetcher.call_count(), 4);
+  clock.advance(Duration::from_secs(1));
+  resolver.resolve("k2").await.expect("previous ttl expires");
 
   assert_eq!(
     fetcher.etags(),
     vec![
       None,
       Some("\"v1\"".into()),
+      None,
       Some("\"v2\"".into()),
-      Some("\"v2\"".into()),
+      Some("\"v2\"".into())
     ]
   );
 
@@ -337,22 +322,13 @@ async fn single_flight_coalesces_cold_fetch_into_fresh_cache_hit_for_waiters() {
   });
   fetcher.started.notified().await;
 
-  let reads_before_second = clock.reads();
-  let second = tokio::spawn({
-    let resolver = resolver.clone();
-    async move { resolver.resolve("k1").await }
-  });
-  // Wait until the second caller has passed the fast-path fresh_lookup check
-  // (2 clock reads: started_at + fast-path check) and is waiting on refresh lock.
-  clock.wait_for_reads(reads_before_second + 2).await;
-
+  let mut second = std::pin::pin!(resolver.resolve("k1"));
+  let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+  assert!(second.as_mut().poll(&mut context).is_pending());
   fetcher.release.notify_one();
 
   first.await.expect("first task").expect("first resolves k1");
-  second
-    .await
-    .expect("second task")
-    .expect("second resolves k1 via fresh_lookup inside lock");
+  second.await.expect("second caller shares the refresh");
   assert_eq!(fetcher.call_count(), 1);
 }
 
@@ -384,8 +360,10 @@ async fn unknown_kid_forces_refresh_and_backoff_throttles_failed_retries() {
   let resolver = JwksResolver::with_clock(fetcher.clone(), clock.clone());
 
   resolver.resolve("k1").await.expect("k1 loads");
-  clock.advance(Duration::from_secs(1));
-  resolver.resolve("k2").await.expect("k2 triggers rotation");
+  resolver
+    .resolve("k2")
+    .await
+    .expect("rotation within the same clock tick");
   assert_eq!(fetcher.call_count(), 2);
 
   clock.advance(Duration::from_secs(1));
@@ -573,12 +551,42 @@ async fn spawn_raw_jwks_server(
 }
 
 #[tokio::test]
+async fn stalled_jwks_download_releases_the_refresh_lock() {
+  let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+  let addr = listener.local_addr().expect("address");
+  let client = reqwest::Client::builder()
+    .no_proxy()
+    .build()
+    .expect("client");
+  let fetcher = HttpJwksFetcher::new(
+    client,
+    Url::parse(&format!("http://{addr}/keys")).expect("url"),
+  );
+  let resolver = Arc::new(JwksResolver::new(Arc::new(fetcher)));
+  let pending = tokio::spawn({
+    let resolver = resolver.clone();
+    async move { resolver.resolve("key").await }
+  });
+  let (_socket, _) = listener.accept().await.expect("accepted");
+  tokio::time::pause();
+  let first = tokio::time::timeout(Duration::from_secs(30), pending)
+    .await
+    .expect("download must be bounded")
+    .expect("task");
+  assert_eq!(first.err(), Some(RathError::ProviderUnavailable));
+  assert_eq!(
+    resolver.resolve("key").await.err(),
+    Some(RathError::ProviderUnavailable)
+  );
+}
+
+#[tokio::test]
 async fn http_jwks_fetcher_handles_conditional_headers_and_status_errors() {
   let valid_body = jwks_bytes(&["k1"]);
   let (addr, seen_requests, server) = spawn_raw_jwks_server(vec![
     [
       format!(
-        "HTTP/1.1 200 OK\r\nCache-Control: public, MAX-AGE=\"120\"\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nCache-Control: public\r\nCache-Control: MAX-AGE=\"120\"\r\nAge: 115\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         valid_body.len()
       )
       .into_bytes(),
@@ -611,7 +619,7 @@ async fn http_jwks_fetcher_handles_conditional_headers_and_status_errors() {
       max_age: Some(d),
       etag: Some(ref tag),
       ..
-    } if d == Duration::from_secs(120) && tag == "\"v1\""
+    } if d == Duration::from_secs(5) && tag == "\"v1\""
   ));
 
   let non_utf8 = fetcher
