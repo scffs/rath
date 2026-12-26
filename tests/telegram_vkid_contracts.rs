@@ -740,6 +740,25 @@ mod telegram_contracts {
     assert_eq!(identity.phone, None);
     assert_eq!(identity.phone_verified, None);
 
+    claims["phone_number"] = json!("+123456789");
+    for flag in [Some(false), None] {
+      if let Some(value) = flag {
+        claims["phone_number_verified"] = json!(value);
+      } else {
+        claims
+          .as_object_mut()
+          .expect("claims")
+          .remove("phone_number_verified");
+      }
+      let signed = sign_rs256(Some("oidc-1"), &claims);
+      let identity = auth
+        .verify_telegram_id_token(&signed, &nonce)
+        .await
+        .expect("phone");
+      assert_eq!(identity.phone.as_deref(), Some("+123456789"));
+      assert_eq!(identity.phone_verified, flag);
+    }
+
     for (sub, issued, expires) in [
       ("valid", now + 600, now + 900),
       ("valid", now, now),
@@ -1331,6 +1350,12 @@ mod vkid_contracts {
       Some("application/json")
     );
     let auth_form = requests[0].form_pairs();
+    assert_eq!(auth_form["code"], "vk-auth-code");
+    assert_eq!(auth_form["client_id"], "51800001");
+    assert_eq!(
+      auth_form["redirect_uri"],
+      "https://app.example/auth/vkid/callback"
+    );
     assert_eq!(
       auth_form.get("grant_type").map(String::as_str),
       Some("authorization_code")

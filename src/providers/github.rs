@@ -191,9 +191,12 @@ impl GithubProvider {
       ProviderKind::Github,
       self.get_api(&self.user_info_url, bearer_header),
       |body, headers| {
-        let grant = headers
-          .get("x-oauth-scopes")
-          .map(|value| value.to_str().is_ok_and(has_email_scope));
+        let grant = headers.contains_key("x-oauth-scopes").then(|| {
+          headers
+            .get_all("x-oauth-scopes")
+            .iter()
+            .any(|value| value.to_str().is_ok_and(has_email_scope))
+        });
         Ok((parse_profile(body)?, grant))
       },
     )
