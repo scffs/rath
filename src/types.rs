@@ -355,7 +355,7 @@ pub struct AuthorizationRequest<'a> {
   pub nonce: Option<&'a Nonce>,
   /// Optional per-request scope override replacing the provider's configured scopes.
   pub scopes: Option<&'a [&'a str]>,
-  /// Optional extra query parameters appended verbatim to the authorization URL.
+  /// Extra query parameters. These cannot override protocol fields or options already set by the provider.
   pub extra_params: &'a [(&'a str, &'a str)],
 }
 

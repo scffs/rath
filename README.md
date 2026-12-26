@@ -117,7 +117,7 @@ async fn finish_login(
 ## Security & performance highlights
 
 - **Typed protocol primitives**: `CsrfState`, `Nonce`, `PkceVerifier` (RFC 7636 `43..=128` validated, `SecretString`-backed), and stack-allocated 43-byte `PkceChallenge` (`0` heap allocs) prevent parameter-swap bugs and secret leaks.
-- **Zero-copy deserialization & low-allocation hot paths**: single-chunk `Bytes` response fast-path, pre-sized `authorization_url` formatting (`0` reallocs), borrowed `#[derive(Deserialize)]` structs (no `serde_json::Value` DOM), `&RawValue` JWKS parsing, cached `Arc<DecodingKey>`, and pre-built `Validation` / `HeaderValue`s.
+- **Zero-copy deserialization & low-allocation hot paths**: single-chunk `Bytes` response fast-path, direct query encoding on a copy of the parsed authorization endpoint, borrowed `#[derive(Deserialize)]` structs (no `serde_json::Value` DOM), `&RawValue` JWKS parsing, cached `Arc<DecodingKey>`, and pre-built `Validation` / `HeaderValue`s.
 - **Hardened HTTP transport**: redirects disabled, explicit connect/read/total timeouts, bounded streaming response reads, `403` rate-limit detection, typed `OAuthErrorCode` & `RathError::is_retryable()`, and isolated per-provider proxies.
 
 ## Development

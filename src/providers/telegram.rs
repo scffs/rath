@@ -149,6 +149,7 @@ impl TelegramProvider {
       state: request.state,
       pkce_challenge: Some(request.pkce_challenge),
       nonce: Some(nonce),
+      provider_params: &[],
       extra_params: request.extra_params,
     })
   }

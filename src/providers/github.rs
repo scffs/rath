@@ -114,19 +114,6 @@ impl GithubProvider {
       fixed_len += 1;
     }
 
-    let combined;
-    let extra_params: &[(&str, &str)] = if request.extra_params.is_empty() {
-      &fixed[..fixed_len]
-    } else if fixed_len == 0 {
-      request.extra_params
-    } else {
-      let mut all = Vec::with_capacity(fixed_len + request.extra_params.len());
-      all.extend_from_slice(&fixed[..fixed_len]);
-      all.extend_from_slice(request.extra_params);
-      combined = all;
-      combined.as_slice()
-    };
-
     build_authorization_url(&AuthUrlParams {
       base: &self.authorization_url,
       client_id: &self.client_id,
@@ -135,7 +122,8 @@ impl GithubProvider {
       state: request.state,
       pkce_challenge: self.pkce_enabled.then_some(request.pkce_challenge),
       nonce: None,
-      extra_params,
+      provider_params: &fixed[..fixed_len],
+      extra_params: request.extra_params,
     })
   }
 

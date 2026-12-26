@@ -1114,7 +1114,7 @@ mod vkid_contracts {
           pkce.challenge(),
         )
         .with_scopes(&["email"])
-        .with_extra_params(&[("custom", "val")]),
+        .with_extra_params(&[("custom", "кириллица +&=%?#")]),
       )
       .expect("overridden VK ID auth URL builds");
     let over_q: HashMap<_, _> = overridden.query_pairs().into_owned().collect();
@@ -1123,7 +1123,43 @@ mod vkid_contracts {
     assert_eq!(over_q.get("lang_id").map(String::as_str), Some("0"));
     assert_eq!(over_q.get("scheme").map(String::as_str), Some("light"));
     assert_eq!(over_q.get("prompt").map(String::as_str), Some("none"));
-    assert_eq!(over_q.get("custom").map(String::as_str), Some("val"));
+    assert_eq!(
+      over_q.get("custom").map(String::as_str),
+      Some("кириллица +&=%?#")
+    );
+  }
+
+  #[test]
+  fn extra_parameters_cannot_replace_protocol_or_provider_fields() {
+    let auth = Rath::builder()
+      .vkid(VkIdConfig::new("vk-client"))
+      .build()
+      .expect("client");
+    let start = AuthorizationStart::vkid(VkIdService::OkRu);
+    for key in [
+      "response_type",
+      "client_id",
+      "state",
+      "redirect_uri",
+      "scope",
+      "code_challenge",
+      "code_challenge_method",
+      "nonce",
+      "provider",
+    ] {
+      assert_eq!(
+        auth
+          .start_authorization_with(
+            &start,
+            "https://app.example/cb",
+            None,
+            &[(key, "duplicate")]
+          )
+          .err(),
+        Some(RathError::InvalidFlow),
+        "{key}"
+      );
+    }
   }
 
   fn assert_vkid_post_form_wire(

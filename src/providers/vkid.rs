@@ -111,18 +111,6 @@ impl VkIdProvider {
       stack_len += 1;
     }
 
-    let combined_extras;
-    let extra_params = if request.extra_params.is_empty() {
-      &stack_extras[..stack_len]
-    } else {
-      combined_extras = stack_extras[..stack_len]
-        .iter()
-        .chain(request.extra_params.iter())
-        .copied()
-        .collect::<Vec<_>>();
-      combined_extras.as_slice()
-    };
-
     build_authorization_url(&AuthUrlParams {
       base: &self.authorization_url,
       client_id: &self.client_id,
@@ -131,7 +119,8 @@ impl VkIdProvider {
       state: request.state,
       pkce_challenge: Some(request.pkce_challenge),
       nonce: None,
-      extra_params,
+      provider_params: &stack_extras[..stack_len],
+      extra_params: request.extra_params,
     })
   }
 

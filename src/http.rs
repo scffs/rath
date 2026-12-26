@@ -50,7 +50,7 @@ use tracing::{debug, warn};
   feature = "vkid",
   feature = "github"
 ))]
-use url::{Url, form_urlencoded};
+use url::Url;
 
 #[cfg(any(
   feature = "telegram",
@@ -300,7 +300,7 @@ pub(crate) fn build_http_client(proxy_url: Option<&SecretString>) -> Result<Clie
   })
 }
 
-/// Parameters for building a pre-sized OAuth 2.0 / OIDC authorization URL without reallocations.
+/// Standard, provider-specific, and caller-supplied authorization parameters.
 #[cfg(any(
   feature = "telegram",
   feature = "yandex",
@@ -315,10 +315,11 @@ pub(crate) struct AuthUrlParams<'a> {
   pub(crate) state: &'a CsrfState,
   pub(crate) pkce_challenge: Option<PkceChallenge>,
   pub(crate) nonce: Option<&'a Nonce>,
+  pub(crate) provider_params: &'a [(&'a str, &'a str)],
   pub(crate) extra_params: &'a [(&'a str, &'a str)],
 }
 
-/// Builds an OAuth 2.0 / OIDC authorization URL using a pre-sized query buffer (zero reallocs).
+/// Appends encoded parameters directly to a copy of the validated provider endpoint.
 #[cfg(any(
   feature = "telegram",
   feature = "yandex",
@@ -326,51 +327,47 @@ pub(crate) struct AuthUrlParams<'a> {
   feature = "github"
 ))]
 pub(crate) fn build_authorization_url(params: &AuthUrlParams<'_>) -> Result<Url, RathError> {
-  let scope = params.scope.map(str::trim).filter(|s| !s.is_empty());
-  let mut estimated = params.base.as_str().len()
-    + 128
-    + params.client_id.len()
-    + params.redirect_uri.len() * 2
-    + params.state.as_str().len()
-    + scope.map_or(0, |s| s.len() + 16)
-    + params.nonce.map_or(0, |n| n.as_str().len() + 12);
-  for &(k, v) in params.extra_params {
-    estimated = estimated.saturating_add(k.len() + v.len() * 2 + 4);
+  for &(key, _) in params.extra_params {
+    if matches!(
+      key,
+      "response_type"
+        | "client_id"
+        | "redirect_uri"
+        | "scope"
+        | "state"
+        | "code_challenge"
+        | "code_challenge_method"
+        | "nonce"
+    ) || params.provider_params.iter().any(|&(name, _)| name == key)
+    {
+      return Err(RathError::InvalidFlow);
+    }
   }
 
-  let mut raw = String::with_capacity(estimated);
-  raw.push_str(params.base.as_str());
-  raw.push(if params.base.query().is_some() {
-    '&'
-  } else {
-    '?'
-  });
-
+  let mut url = params.base.clone();
   {
-    let query_start = raw.len();
-    let mut serializer = form_urlencoded::Serializer::for_suffix(&mut raw, query_start);
-    serializer
+    let mut query = url.query_pairs_mut();
+    query
       .append_pair("response_type", "code")
       .append_pair("client_id", params.client_id)
       .append_pair("redirect_uri", params.redirect_uri);
-    if let Some(scope_value) = scope {
-      serializer.append_pair("scope", scope_value);
+    if let Some(scope) = params.scope.map(str::trim).filter(|s| !s.is_empty()) {
+      query.append_pair("scope", scope);
     }
-    serializer.append_pair("state", params.state.as_str());
+    query.append_pair("state", params.state.as_str());
     if let Some(challenge) = params.pkce_challenge {
-      serializer
+      query
         .append_pair("code_challenge", challenge.as_str())
         .append_pair("code_challenge_method", "S256");
     }
     if let Some(nonce) = params.nonce {
-      serializer.append_pair("nonce", nonce.as_str());
+      query.append_pair("nonce", nonce.as_str());
     }
-    for &(key, value) in params.extra_params {
-      serializer.append_pair(key, value);
-    }
+    query
+      .extend_pairs(params.provider_params)
+      .extend_pairs(params.extra_params);
   }
-
-  Url::parse(&raw).map_err(|error| RathError::InvalidConfig(ConfigError::InvalidUrl(error)))
+  Ok(url)
 }
 
 #[cfg(any(
@@ -939,7 +936,8 @@ mod tests {
       state: &state,
       pkce_challenge: Some(pkce.challenge()),
       nonce: Some(&nonce),
-      extra_params: &[("provider", "vkid"), ("prompt", "login")],
+      provider_params: &[("provider", "vkid")],
+      extra_params: &[("prompt", "login")],
     })
     .expect("authorization url builds");
     assert!(!built.as_str().contains("?&"));
@@ -959,6 +957,7 @@ mod tests {
       state: &state,
       pkce_challenge: None,
       nonce: None,
+      provider_params: &[],
       extra_params: &[],
     })
     .expect("appended authorization url builds");
