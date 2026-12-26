@@ -794,7 +794,7 @@ mod telegram_contracts {
   async fn telegram_jwks_outage_requires_a_new_code_only_after_exchange() {
     let token = sign_rs256(Some("oidc-1"), &json!({"sub": "test"}));
     let payload = json!({"access_token":"issued","token_type":"Bearer","id_token":token});
-    let (addr, _, server) = spawn_sequential_server(vec![
+    let (addr, requests, server) = spawn_sequential_server(vec![
       json_response("200 OK", &payload.to_string()),
       json_response("503 Service Unavailable", "{}"),
     ])
@@ -823,6 +823,14 @@ mod telegram_contracts {
       )
       .await;
     assert_eq!(result.err(), Some(RathError::AuthorizationRestartRequired));
+    assert_eq!(
+      requests
+        .lock()
+        .expect("requests")
+        .last()
+        .map(|req| req.target.as_str()),
+      Some("/keys")
+    );
     assert_eq!(
       auth.verify_telegram_id_token(&token, &nonce).await.err(),
       Some(RathError::ProviderUnavailable)
@@ -1773,6 +1781,7 @@ mod vkid_contracts {
       raw_response("200 OK", "", ""),
       json_response("202 Accepted", r#"{"response":1}"#),
       raw_response("202 Accepted", "", ""),
+      raw_response("204 No Content", "", ""),
     ])
     .await;
 
@@ -1842,6 +1851,10 @@ mod vkid_contracts {
         .await,
       Err(RathError::InvalidProviderResponse)
     );
+    auth
+      .revoke_token(RevokeTokenRequest::new(ProviderKind::VkId, &acc_tok))
+      .await
+      .expect("204 confirms revocation");
     server.await.expect("server completes");
 
     let reqs = captured.lock().expect("captured lock");

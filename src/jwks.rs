@@ -317,12 +317,13 @@ impl JwksResolver {
       return Err(RathError::InvalidIdentity);
     }
 
-    let generation = {
+    let (generation, started_at) = {
       let cache = self.cache.lock().await;
-      if let Some(result) = cache.fresh_lookup(key_id, expected_algorithm, clock_now()) {
+      let now = clock_now();
+      if let Some(result) = cache.fresh_lookup(key_id, expected_algorithm, now) {
         return result;
       }
-      cache.generation
+      (cache.generation, now)
     };
 
     // Only refreshes serialize behind the network call; valid cached keys do
@@ -335,12 +336,22 @@ impl JwksResolver {
       return result;
     }
 
-    if cache.generation != generation
+    // A waiter may resume after the response it was waiting on has expired.
+    let can_share = cache.generation != generation
+      && cache
+        .stale_until
+        .is_some_and(|deadline| checked_at <= deadline);
+    if can_share
       || cache
         .refresh_retry_after
         .is_some_and(|retry_after| checked_at < retry_after)
     {
       return cache.result_after_shared_refresh(key_id, expected_algorithm, checked_at);
+    }
+
+    // Revalidation-only responses can otherwise queue one full request per waiter.
+    if checked_at.saturating_duration_since(started_at) >= PROVIDER_REQUEST_TIMEOUT {
+      return Err(RathError::ProviderUnavailable);
     }
 
     let etag = cache.etag.clone();
@@ -508,8 +519,7 @@ impl JwksCache {
     fetch: Result<Refresh, JwksFetchError>,
     now: Instant,
   ) -> Result<Arc<DecodingKey>, RathError> {
-    let generation = self.generation;
-    self.generation = generation.wrapping_add(1);
+    self.generation = self.generation.wrapping_add(1);
     let response = match fetch {
       Ok(response) => response,
       Err(error) => {
@@ -534,10 +544,7 @@ impl JwksCache {
     let found = self.lookup_key(key_id, expected_algorithm);
     if self.policy == JwksCachePolicy::NoStore {
       // Each waiter needs its own request when reuse is forbidden.
-      *self = Self {
-        generation,
-        ..Self::default()
-      };
+      *self = Self::default();
     } else {
       self.record_refresh_success(now, response.fresh_for, response.fallback);
       // Remember at most one short, absent ID. A different ID can still
@@ -560,27 +567,43 @@ impl JwksCache {
   }
 }
 
+// Commas inside quoted extension values do not separate directives.
+fn cache_directives(field: &str) -> impl Iterator<Item = &str> {
+  let mut quoted = false;
+  let mut escaped = false;
+  field.split(move |ch| {
+    match ch {
+      _ if escaped => escaped = false,
+      '\\' if quoted => escaped = true,
+      '"' => quoted = !quoted,
+      ',' => return !quoted,
+      _ => {}
+    }
+    false
+  })
+}
+
 fn cache_control(headers: &header::HeaderMap) -> (Option<Duration>, Option<JwksCachePolicy>) {
   let mut max_age = None;
   let mut policy = JwksCachePolicy::Standard;
-  let directives = headers
-    .get_all(header::CACHE_CONTROL)
-    .iter()
-    .filter_map(|field| field.to_str().ok())
-    .flat_map(|field| field.split(','));
-  for directive in directives {
-    let (name, value) = directive.split_once('=').unwrap_or((directive, ""));
-    let name = name.trim();
-    if name.eq_ignore_ascii_case("max-age") {
-      if let Ok(seconds) = value.trim().trim_matches('"').parse::<u64>() {
-        max_age = Some(seconds.min(max_age.unwrap_or(u64::MAX)));
+  for field in headers.get_all(header::CACHE_CONTROL) {
+    let Ok(value) = field.to_str() else {
+      return (None, Some(JwksCachePolicy::NoStore));
+    };
+    for directive in cache_directives(value) {
+      let (name, value) = directive.split_once('=').unwrap_or((directive, ""));
+      let name = name.trim();
+      if name.eq_ignore_ascii_case("max-age") {
+        if let Ok(seconds) = value.trim().trim_matches('"').parse::<u64>() {
+          max_age = Some(seconds.min(max_age.unwrap_or(u64::MAX)));
+        }
+      } else if name.eq_ignore_ascii_case("no-store") {
+        policy = JwksCachePolicy::NoStore;
+      } else if name.eq_ignore_ascii_case("no-cache") {
+        policy = policy.max(JwksCachePolicy::NoCache);
+      } else if name.eq_ignore_ascii_case("must-revalidate") {
+        policy = policy.max(JwksCachePolicy::MustRevalidate);
       }
-    } else if name.eq_ignore_ascii_case("no-store") {
-      policy = JwksCachePolicy::NoStore;
-    } else if name.eq_ignore_ascii_case("no-cache") {
-      policy = policy.max(JwksCachePolicy::NoCache);
-    } else if name.eq_ignore_ascii_case("must-revalidate") {
-      policy = policy.max(JwksCachePolicy::MustRevalidate);
     }
   }
   (

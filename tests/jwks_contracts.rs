@@ -402,6 +402,7 @@ async fn unknown_kid_forces_refresh_and_backoff_throttles_failed_retries() {
 #[tokio::test]
 async fn repeated_misses_wait_briefly_but_other_rotations_are_visible_immediately() {
   let clock = Arc::new(ManualClock::new(Instant::now()));
+  let rotated = "r".repeat(256);
   let fetcher = Arc::new(ScriptedFetcher::new(vec![
     Ok(JwksFetch::Modified {
       encoded: jwks_bytes(&["existing"]),
@@ -413,7 +414,7 @@ async fn repeated_misses_wait_briefly_but_other_rotations_are_visible_immediatel
       etag: None,
     }),
     Ok(JwksFetch::Modified {
-      encoded: jwks_bytes(&["rotated", "other"]),
+      encoded: jwks_bytes(&[&rotated, "other"]),
       max_age: Some(Duration::from_secs(60)),
       etag: None,
     }),
@@ -423,7 +424,7 @@ async fn repeated_misses_wait_briefly_but_other_rotations_are_visible_immediatel
   resolver.resolve("existing").await.expect("warm cache");
   for _ in 0..3 {
     assert_eq!(
-      resolver.resolve("rotated").await.err(),
+      resolver.resolve(&rotated).await.err(),
       Some(RathError::InvalidIdentity)
     );
     clock.advance(Duration::from_secs(1));
@@ -434,7 +435,7 @@ async fn repeated_misses_wait_briefly_but_other_rotations_are_visible_immediatel
     .await
     .expect("a new ID can trigger rotation");
   resolver
-    .resolve("rotated")
+    .resolve(&rotated)
     .await
     .expect("the document replaced the previous miss");
   assert_eq!(fetcher.call_count(), 3);
@@ -442,7 +443,7 @@ async fn repeated_misses_wait_briefly_but_other_rotations_are_visible_immediatel
 
 #[tokio::test]
 async fn large_key_ids_can_rotate_without_being_retained_as_misses() {
-  let large_id = "key".repeat(1024);
+  let large_id = "k".repeat(257);
   let fetcher = Arc::new(ScriptedFetcher::new(
     [jwks_bytes(&["old"]), jwks_bytes(&[&large_id])]
       .into_iter()
@@ -704,7 +705,11 @@ async fn expired_documents_cannot_extend_the_fallback_window() {
 
 #[tokio::test]
 async fn cache_directives_apply_to_refresh_and_outages() {
-  for (control, conditional) in [("no-cache", true), ("No-Store, no-cache", false)] {
+  for (control, conditional) in [
+    ("no-cache", true),
+    ("No-Store, no-cache", false),
+    (r"invalid=unquoted\, no-store", false),
+  ] {
     let (addr, requests, server) = spawn_raw_jwks_server(vec![
       keys_response(&format!(
         "Cache-Control: max-age=600\r\nCache-Control: {control}"
@@ -729,6 +734,69 @@ async fn cache_directives_apply_to_refresh_and_outages() {
       conditional
     );
   }
+}
+
+#[tokio::test]
+async fn delayed_waiter_checks_deadlines_before_reusing_a_refresh() {
+  for (policy, delay, requests_expected, expected_error) in [
+    (
+      "must-revalidate, max-age=1",
+      1,
+      2,
+      Some(RathError::ProviderUnavailable),
+    ),
+    ("max-age=60\r\nAge: 86459", 1, 1, None),
+    (
+      "max-age=60\r\nAge: 86459",
+      2,
+      2,
+      Some(RathError::ProviderUnavailable),
+    ),
+    ("no-store", 14, 1, Some(RathError::ProviderUnavailable)),
+  ] {
+    let (addr, requests, server) = spawn_raw_jwks_server(vec![
+      keys_response(&format!("Cache-Control: {policy}")),
+      b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        .to_vec(),
+    ])
+    .await;
+    let clock = Arc::new(ManualClock::new(Instant::now()));
+    let resolver = http_resolver(addr, clock.clone());
+    let ((), waiting) = tokio::join!(biased;
+      async {
+        resolver.resolve("k").await.expect("first lookup");
+        clock.advance(Duration::from_secs(delay));
+      },
+      resolver.resolve("k")
+    );
+    assert_eq!(waiting.err(), expected_error, "{policy}");
+    server.abort();
+    assert_eq!(requests.lock().expect("requests").len(), requests_expected);
+  }
+}
+
+#[tokio::test]
+async fn unreadable_cache_fields_do_not_enable_reuse() {
+  let (addr, _, server) = spawn_raw_jwks_server(vec![
+    keys_response("Cache-Control: no-cache"),
+    b"HTTP/1.1 304 Not Modified\r\nCache-Control: max-age=\xff\xfe\r\nConnection: close\r\n\r\n"
+      .to_vec(),
+    keys_response("Cache-Control: no-store, ext=\"café\""),
+    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+  ])
+  .await;
+  let resolver = http_resolver(addr, Arc::new(ManualClock::new(Instant::now())));
+  for _ in 0..3 {
+    resolver
+      .resolve("k")
+      .await
+      .expect("current request succeeds");
+  }
+  assert_eq!(
+    resolver.resolve("k").await.err(),
+    Some(RathError::ProviderUnavailable)
+  );
+  server.await.expect("server");
 }
 
 #[tokio::test]
@@ -774,7 +842,9 @@ async fn revalidation_preserves_cache_restrictions_until_replaced() {
 #[tokio::test]
 async fn revalidation_uses_the_original_lifetime_and_the_new_response_age() {
   let (addr, requests, server) = spawn_raw_jwks_server(vec![
-    keys_response("Cache-Control: max-age=120\r\nAge: 119"),
+    keys_response(
+      "Cache-Control: ext=\"ignore\\\", no-store, max-age=0, end\", max-age=120\r\nAge: 119",
+    ),
     b"HTTP/1.1 304 Not Modified\r\nAge: 10\r\nConnection: close\r\n\r\n".to_vec(),
     b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
   ])
