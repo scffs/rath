@@ -1,6 +1,8 @@
 use std::{borrow::Cow, sync::Arc, time::Duration};
 
-use jsonwebtoken::{Algorithm, Validation, decode, decode_header, errors::ErrorKind};
+use jsonwebtoken::{
+  Algorithm, Validation, decode, decode_header, errors::ErrorKind, get_current_timestamp,
+};
 use reqwest::{Client, header::HeaderValue};
 use secrecy::SecretString;
 use serde::Deserialize;
@@ -12,8 +14,9 @@ use crate::{
   error::{ConfigError, RathError},
   http::{
     AuthUrlParams, build_authorization_url, build_basic_auth_header, decode_oauth_200_error,
-    exchange_token, full_name, is_valid_access_token, parse_endpoint, profile_avatar, split_scopes,
-    trim_non_empty, validate_client_id, validate_refresh_token, validate_secret,
+    decode_object, exchange_token, full_name, is_valid_access_token, parse_endpoint,
+    profile_avatar, split_scopes, trim_non_empty, validate_client_id, validate_refresh_token,
+    validate_secret,
   },
   jwks::{HttpJwksFetcher, JwksResolver},
   pkce::Nonce,
@@ -248,7 +251,9 @@ impl TelegramProvider {
       self.client_id.as_ref(),
       nonce.as_str(),
       require_nonce,
+      get_current_timestamp().saturating_add(validation.leeway),
     )?;
+    let phone = trim_non_empty(claims.phone_number);
     let username = trim_non_empty(claims.preferred_username);
     let avatar_url = profile_avatar(claims.picture);
     let display_name = trim_non_empty(claims.name)
@@ -265,8 +270,8 @@ impl TelegramProvider {
       avatar_url,
       email: None,
       email_verified: None,
-      phone: trim_non_empty(claims.phone_number),
-      phone_verified: claims.phone_number_verified,
+      phone_verified: phone.as_ref().and(claims.phone_number_verified),
+      phone,
       verified: None,
     })
   }
@@ -321,7 +326,7 @@ struct TelegramTokenResponse<'a> {
 }
 
 fn decode_token_response(encoded: &[u8]) -> Result<TelegramTokenResponse<'_>, RathError> {
-  let Ok(mut token) = serde_json::from_slice::<TelegramTokenResponse<'_>>(encoded) else {
+  let Ok(mut token) = decode_object::<TelegramTokenResponse<'_>>(encoded) else {
     if let Some(error) = decode_oauth_200_error(ProviderKind::Telegram, encoded) {
       return Err(error);
     }
@@ -355,9 +360,9 @@ struct TelegramClaims {
   id: Option<u64>,
   aud: TelegramAudience,
   #[serde(rename = "exp")]
-  _expires_at: u64,
+  expires_at: u64,
   #[serde(rename = "iat")]
-  _issued_at: u64,
+  issued_at: u64,
   #[serde(default)]
   nonce: Option<String>,
   #[serde(default)]
@@ -383,7 +388,11 @@ fn validate_claims(
   client_id: &str,
   expected_nonce: &str,
   require_nonce: bool,
+  latest_issue_time: u64,
 ) -> Result<(), RathError> {
+  if claims.issued_at >= claims.expires_at || claims.issued_at > latest_issue_time {
+    return Err(RathError::InvalidIdentity);
+  }
   let audience_matches = match &claims.aud {
     TelegramAudience::Single(audience) => audience == client_id,
     TelegramAudience::Multiple(audiences) => {
@@ -401,8 +410,10 @@ fn validate_claims(
     Some(actual) => actual == expected_nonce,
     None => !require_nonce,
   };
-  let subject_valid =
-    !claims.sub.trim().is_empty() && claims.sub.len() <= 255 && claims.sub.is_ascii();
+  let subject_valid = !claims.sub.trim().is_empty()
+    && claims.sub.len() <= 255
+    && claims.sub.is_ascii()
+    && !claims.sub.bytes().any(|b| b.is_ascii_control());
 
   if audience_matches && authorized_party_matches && nonce_matches && subject_valid {
     Ok(())
@@ -419,13 +430,28 @@ mod tests {
   use reqwest::Client;
   use secrecy::ExposeSecret as _;
 
-  use super::{TelegramProvider, cow_to_secret, decode_token_response};
+  use super::{TelegramProvider, cow_to_secret, decode_token_response, validate_claims};
   use crate::{
     config::TelegramConfig,
     error::RathError,
     pkce::{CsrfState, Nonce, PkcePair},
     types::{AuthorizationRequest, AuthorizationStart, CallbackCode, ExchangeRequest},
   };
+
+  #[test]
+  fn telegram_accepts_issuance_up_to_the_clock_skew_boundary() {
+    let claims =
+      serde_json::from_str(r#"{"aud":"client","sub":"user","iat":160,"exp":200,"nonce":"saved"}"#)
+        .expect("claims");
+    assert_eq!(
+      validate_claims(&claims, "client", "saved", true, 160),
+      Ok(())
+    );
+    assert_eq!(
+      validate_claims(&claims, "client", "saved", true, 159),
+      Err(RathError::InvalidIdentity)
+    );
+  }
 
   #[tokio::test]
   async fn telegram_provider_defensive_guards_and_escaped_tokens() {

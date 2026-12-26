@@ -346,7 +346,10 @@ fn vkid_only_requires_a_valid_device_for_successful_callbacks() {
       [("state", state.as_str()), ("error", "access_denied")],
       &state
     ),
-    Err(RathError::UserDenied { .. })
+    Err(RathError::ProviderRejected {
+      code: Some(OAuthErrorCode::AccessDenied),
+      status: None
+    })
   ));
 }
 

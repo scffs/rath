@@ -24,7 +24,7 @@ The quick start uses the default features, which enable all four providers and `
 
 ```toml
 [dependencies]
-rath = { git = "https://github.com/scffs/rath", tag = "v0.1.1", default-features = false, features = ["github", "reqwest-rustls"] }
+rath = { git = "https://github.com/scffs/rath", tag = "v0.1.2", default-features = false, features = ["github", "reqwest-rustls"] }
 ```
 
 | Feature | Enables |
@@ -76,7 +76,11 @@ fn start_login(auth: &Rath) -> Result<AuthorizationFlow, rath::RathError> {
 }
 ```
 
-Telegram redirects require `openid`. With only `EdDSA` enabled, set `.with_scopes(["openid"])`. For GitHub OAuth Apps, include `user:email` or `user` when requesting the primary email. For GitHub Apps, grant the account permission and use `.without_scopes()` or `.with_scopes(["offline_access"])`. If a user grants fewer OAuth scopes and omits email access, login succeeds with no verified email and Rath skips `/user/emails`.
+Only put public options in `extra_params`. Pass each name once, except for `resource` indicators. Rath rejects duplicate names, reserved fields and token credentials before building the redirect.
+
+Telegram redirects require `openid`. With only `EdDSA` enabled, set `.with_scopes(["openid"])`. The ID token must have an issuance time before its expiration. Rath allows up to 60 seconds of clock skew for future issuance times.
+
+For GitHub OAuth Apps, include `user:email` or `user` when requesting the primary email. For GitHub Apps, grant the account permission and use `.without_scopes()` or `.with_scopes(["offline_access"])`. Rath skips `/user/emails` if the token or the profile's `X-OAuth-Scopes` header excludes email access. If an app has no explicit OAuth grant and GitHub denies access to the first email page, login succeeds without an email. Rate limits still require a new login. The lookup shares a 14-second timeout and a 128 KiB response limit across all pages.
 
 Use `RathBuilder::http_client(reqwest::Client)` to reuse an application HTTP client pool across direct providers. Disable redirects and set a request timeout on the supplied client. Use `Rath::authorization_url(AuthorizationRequest { .. })` when managing `CsrfState`, `PkcePair`, and `Nonce` explicitly.
 
@@ -122,7 +126,7 @@ Only `email_verified == Some(true)` indicates explicit verification. Yandex ID r
 
 ### 3. Refresh tokens and end sessions
 
-- **VK ID** requires the callback `device_id` for exchange and refresh. Save it alongside the refresh token. `logout_vkid` expects `{"response":1}` to confirm logout.
+- **VK ID** requires the callback `device_id` for exchange and refresh. Save it alongside the refresh token. Rath sends the configured `service_token` on both requests. For refresh, Rath generates a fresh `state` unless you provide one and checks the returned value. Both `revoke_token` and `logout_vkid` require `{"response":1}`. VK ID account restrictions (`access_denied`) return `ProviderRejected`.
 - **Yandex ID** reports the same lifetime for both tokens when it issues a refresh token. Required scopes take precedence over configured optional scopes. Revocation needs a confidential client and a token issued for a `device_id`.
 - **GitHub** rotates refresh tokens. Store the new token and omit `RefreshTokenRequest::with_scopes`. Requesting a scope change returns `UnsupportedOperation` before the token is sent.
 
@@ -130,7 +134,9 @@ Only `email_verified == Some(true)` indicates explicit verification. Yandex ID r
 
 Reuse the same `Rath` client across logins. Its resolver accounts for `Age` and respects `no-store`, `no-cache`, and `must-revalidate`. During an outage, eligible cached keys remain usable for up to 24 hours after expiry. Time already spent stale upstream counts toward that limit.
 
-A missing `kid` triggers a refresh. While the document stays fresh, the resolver remembers the last missing ID (up to 256 bytes) for up to five seconds. A new key published under that same ID may take that long to appear. A different ID can trigger an immediate lookup.
+A missing `kid` triggers a refresh. While the document stays fresh, the resolver remembers up to 16 missing IDs of at most 256 bytes each for five seconds. A key published under a recently missing ID may take that long to appear. A new ID can trigger an immediate lookup.
+
+The HTTP resolver allows 14 seconds for waiting on another refresh, downloading the document and retrying an inconsistent `ETag`. Custom `JwksFetcher` implementations can opt into this shared deadline with `refresh_timeout` or manage timeouts themselves.
 
 ## Security & performance highlights
 

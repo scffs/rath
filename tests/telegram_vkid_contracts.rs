@@ -716,6 +716,69 @@ mod telegram_contracts {
   }
 
   #[tokio::test]
+  async fn telegram_checks_subject_and_issuance_time_and_requires_a_phone_for_verification() {
+    let now = now_unix();
+    let nonce = Nonce::generate();
+    let auth = telegram_rath_with_static_jwks(&[TelegramSigningAlg::Rs256]);
+    let longest = "x".repeat(255);
+    let mut claims = json!({
+      "iss": "https://oauth.telegram.org",
+      "sub": longest,
+      "aud": "tg-bot-client",
+      "exp": now + 300,
+      "iat": now + 10,
+      "nonce": nonce.as_str(),
+      "phone_number": " ",
+      "phone_number_verified": true
+    });
+    let signed = sign_rs256(Some("oidc-1"), &claims);
+    let identity = auth
+      .verify_telegram_id_token(&signed, &nonce)
+      .await
+      .expect("small clock skew");
+    assert_eq!(identity.subject, longest);
+    assert_eq!(identity.phone, None);
+    assert_eq!(identity.phone_verified, None);
+
+    claims["phone_number"] = json!("+123456789");
+    for flag in [Some(false), None] {
+      if let Some(value) = flag {
+        claims["phone_number_verified"] = json!(value);
+      } else {
+        claims
+          .as_object_mut()
+          .expect("claims")
+          .remove("phone_number_verified");
+      }
+      let signed = sign_rs256(Some("oidc-1"), &claims);
+      let identity = auth
+        .verify_telegram_id_token(&signed, &nonce)
+        .await
+        .expect("phone");
+      assert_eq!(identity.phone.as_deref(), Some("+123456789"));
+      assert_eq!(identity.phone_verified, flag);
+    }
+
+    for (sub, issued, expires) in [
+      ("valid", now + 600, now + 900),
+      ("valid", now, now),
+      ("valid", now + 10, now + 5),
+      ("user\nname", now, now + 300),
+      (&"x".repeat(256), now, now + 300),
+    ] {
+      claims["sub"] = json!(sub);
+      claims["iat"] = json!(issued);
+      claims["exp"] = json!(expires);
+      let token = sign_rs256(Some("oidc-1"), &claims);
+      assert_eq!(
+        auth.verify_telegram_id_token(&token, &nonce).await.err(),
+        Some(RathError::InvalidIdentity),
+        "sub={sub:?} iat={issued} exp={expires}"
+      );
+    }
+  }
+
+  #[tokio::test]
   async fn telegram_verify_id_token_rejects_forged_expired_and_mismatched_tokens() {
     let now = now_unix();
     let nonce = Nonce::generate();
@@ -1040,10 +1103,14 @@ mod vkid_contracts {
     ExchangeRequest, OAuthErrorCode, PkcePair, ProviderKind, Rath, RathError, RefreshTokenRequest,
     RevokeTokenRequest, VkIdConfig, VkIdPrompt, VkIdScheme, VkIdService,
   };
-  use secrecy::{ExposeSecret as _, SecretString};
+  use secrecy::{ExposeSecret, SecretString};
   use serde_json::json;
 
-  use super::{json_response, raw_response, spawn_mock_server, spawn_sequential_server};
+  use tokio::{io::AsyncWriteExt as _, net::TcpListener};
+
+  use super::{
+    json_response, raw_response, read_full_http_request, spawn_mock_server, spawn_sequential_server,
+  };
 
   fn valid_vkid_state() -> CsrfState {
     CsrfState::new("vkid_state_0123456789abcdef_ABCDEF").expect("34-char VK ID state")
@@ -1199,6 +1266,19 @@ mod vkid_contracts {
       "code_challenge",
       "code_challenge_method",
       "nonce",
+      "code_verifier",
+      "client_secret",
+      "service_token",
+      "access_token",
+      "refresh_token",
+      "id_token",
+      "client_assertion",
+      "password",
+      "grant_type",
+      "code",
+      "",
+      " state",
+      "a\tb",
       "provider",
     ] {
       assert_eq!(
@@ -1214,6 +1294,39 @@ mod vkid_contracts {
         "{key}"
       );
     }
+  }
+
+  #[test]
+  fn authorization_rejects_duplicate_options_but_allows_multiple_resource_indicators() {
+    let auth = Rath::builder()
+      .vkid(VkIdConfig::new("vk-client"))
+      .build()
+      .expect("client");
+    let start = AuthorizationStart::vkid(VkIdService::VkId);
+    let flow = |options: &[(&str, &str)]| {
+      auth.start_authorization_with(&start, "https://app.example/cb", None, options)
+    };
+    assert_eq!(
+      flow(&[("prompt", "login"), ("other", "ok"), ("prompt", "consent")]).err(),
+      Some(RathError::InvalidFlow)
+    );
+    let resources = ["https://first.example/", "https://second.example/"];
+    let result = flow(&[
+      ("resource", resources[0]),
+      ("prompt", "login consent"),
+      ("resource", resources[1]),
+    ])
+    .expect("single prompt");
+    let values = |name: &str| {
+      result
+        .url
+        .query_pairs()
+        .filter(|(k, _)| k == name)
+        .map(|(_, v)| v.into_owned())
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(values("resource"), resources);
+    assert_eq!(values("prompt"), ["login consent"]);
   }
 
   fn assert_vkid_post_form_wire(
@@ -1237,6 +1350,12 @@ mod vkid_contracts {
       Some("application/json")
     );
     let auth_form = requests[0].form_pairs();
+    assert_eq!(auth_form["code"], "vk-auth-code");
+    assert_eq!(auth_form["client_id"], "51800001");
+    assert_eq!(
+      auth_form["redirect_uri"],
+      "https://app.example/auth/vkid/callback"
+    );
     assert_eq!(
       auth_form.get("grant_type").map(String::as_str),
       Some("authorization_code")
@@ -1359,6 +1478,22 @@ mod vkid_contracts {
     assert_eq!(result.identity.phone.as_deref(), Some("+79991112233"));
     assert_eq!(result.identity.verified, Some(true));
     assert_eq!(result.tokens.access_token.expose_secret(), "vk-access-1");
+    assert_eq!(
+      result
+        .tokens
+        .refresh_token
+        .as_ref()
+        .map(ExposeSecret::expose_secret),
+      Some("vk-refresh-1")
+    );
+    assert_eq!(
+      result
+        .tokens
+        .id_token
+        .as_ref()
+        .map(ExposeSecret::expose_secret),
+      Some("vk-id-jwt-1")
+    );
     assert_eq!(result.tokens.token_type, "Bearer");
     assert_eq!(result.tokens.expires_in, Some(Duration::from_hours(1)));
     assert_eq!(
@@ -1381,14 +1516,16 @@ mod vkid_contracts {
 
     let (addr, _, server) = spawn_sequential_server(vec![
       json_response("200 OK", &ok_token),
-      json_response("200 OK", r#"{"user":{"user_id":55,"first_name":"Elena","avatar":"https://name@cdn.example/avatar"}}"#),
+      json_response("200 OK", r#"{"user":{"user_id":55,"verified":"false","first_name":"Elena","avatar":"https://name@cdn.example/avatar"}}"#),
       json_response("200 OK", &ok_token),
       json_response(
         "200 OK",
-        r#"{"user":{"user_id":null,"last_name":"Smirnova"}}"#,
+        r#"{"user":{"user_id":null,"last_name":"Smirnova","verified":"true"}}"#,
       ),
       json_response("200 OK", &ok_token),
       json_response("200 OK", r#"{"user":{"first_name":"  ","last_name":""}}"#),
+      json_response("200 OK", &ok_token),
+      json_response("200 OK", r#"{"user":{"verified":"yes"}}"#),
       json_response("200 OK", &ok_token),
       json_response("200 OK", r#"{"user":{"user_id":"999"}}"#),
       json_response("200 OK", &ok_token),
@@ -1418,23 +1555,16 @@ mod vkid_contracts {
     let first = auth.exchange(req()).await.expect("first_name").identity;
     assert_eq!(first.display_name, "Elena");
     assert_eq!(first.avatar_url, None);
+    assert_eq!(first.verified, Some(false));
+    let second = auth.exchange(req()).await.expect("last_name").identity;
+    assert_eq!(second.display_name, "Smirnova");
+    assert_eq!(second.verified, Some(true));
+    let fallback = auth.exchange(req()).await.expect("fallback").identity;
+    assert_eq!(fallback.display_name, "VK ID");
+    assert_eq!(fallback.verified, None);
     assert_eq!(
-      auth
-        .exchange(req())
-        .await
-        .expect("last_name")
-        .identity
-        .display_name,
-      "Smirnova"
-    );
-    assert_eq!(
-      auth
-        .exchange(req())
-        .await
-        .expect("fallback")
-        .identity
-        .display_name,
-      "VK ID"
+      auth.exchange(req()).await.err(),
+      Some(RathError::InvalidProviderResponse)
     );
     for _ in 0..4 {
       assert_eq!(
@@ -1468,6 +1598,8 @@ mod vkid_contracts {
       json_response("200 OK", &ok_token),
       json_response("400 Bad Request", r#"{"error":"slow_down"}"#),
       json_response("200 OK", &ok_token),
+      json_response("200 OK", r#"{"user":[55,null,null,null,null,null,true]}"#),
+      json_response("200 OK", &ok_token),
       json_response("200 OK", "not-json"),
     ])
     .await;
@@ -1498,6 +1630,7 @@ mod vkid_contracts {
         status: Some(400),
       },
       RathError::AuthorizationRestartRequired,
+      RathError::InvalidProviderResponse,
       RathError::InvalidProviderResponse,
     ] {
       assert_eq!(auth.exchange(req()).await.err(), Some(want));
@@ -1552,6 +1685,8 @@ mod vkid_contracts {
       ),
       ExchangeRequest::new(&valid_cb, "https://app.example/cb", &state, pkce.verifier())
         .with_client_ip("   "),
+      ExchangeRequest::new(&valid_cb, "https://app.example/cb", &state, pkce.verifier())
+        .with_client_ip("203.0.113.1, 198.51.100.2"),
     ] {
       assert_eq!(auth.exchange(req).await.err(), Some(RathError::InvalidFlow));
     }
@@ -1633,8 +1768,9 @@ mod vkid_contracts {
         status: Some(400),
       },
       RathError::InvalidConfig(ConfigError::ClientRejected),
-      RathError::UserDenied {
-        description: Some("denied".into()),
+      RathError::ProviderRejected {
+        code: Some(OAuthErrorCode::AccessDenied),
+        status: Some(400),
       },
       RathError::InvalidFlow,
       RathError::InvalidProviderResponse,
@@ -1658,6 +1794,38 @@ mod vkid_contracts {
     }
 
     server.await.expect("server completes");
+  }
+
+  #[tokio::test]
+  async fn vkid_rejects_invalid_refresh_inputs_before_network() {
+    let (addr, requests, server) =
+      spawn_sequential_server(vec![json_response("400 Bad Request", "{}")]).await;
+    let auth = Rath::builder()
+      .vkid(VkIdConfig::new("51800001").with_token_url(format!("http://{addr}/token")))
+      .build()
+      .expect("VK ID builds");
+    let ref_tok = SecretString::from("vk-old-refresh");
+    let bad_tok = SecretString::from("bad token".to_owned());
+    let short_state = CsrfState::new("short").expect("short state");
+
+    for bad_req in [
+      RefreshTokenRequest::new(ProviderKind::VkId, &ref_tok),
+      RefreshTokenRequest::new(ProviderKind::VkId, &ref_tok)
+        .with_device_id("dev-1")
+        .with_client_ip("client.example.org"),
+      RefreshTokenRequest::new(ProviderKind::VkId, &bad_tok).with_device_id("dev-1"),
+      RefreshTokenRequest::new(ProviderKind::VkId, &ref_tok)
+        .with_device_id("dev-1")
+        .with_state(&short_state),
+    ] {
+      assert_eq!(
+        auth.refresh_token(bad_req).await.err(),
+        Some(RathError::InvalidFlow)
+      );
+    }
+
+    server.abort();
+    assert!(requests.lock().expect("requests").is_empty());
   }
 
   #[tokio::test]
@@ -1687,32 +1855,23 @@ mod vkid_contracts {
         r#"{"access_token":"t","refresh_token":"bad token"}"#,
       ),
       json_response("200 OK", r#"{"access_token":"t","error":"invalid_grant"}"#),
-      json_response("200 OK", r#"{"access_token":"t","refresh_token":""}"#),
+      json_response(
+        "200 OK",
+        &json!({"access_token":"t","refresh_token":"","state":state.as_str()}).to_string(),
+      ),
     ])
     .await;
 
     let auth = Rath::builder()
-      .vkid(VkIdConfig::new("51800001").with_token_url(format!("http://{addr}/oauth2/auth")))
+      .vkid(
+        VkIdConfig::new("51800001")
+          .with_service_token("service-credential")
+          .with_token_url(format!("http://{addr}/oauth2/auth")),
+      )
       .build()
       .expect("VK ID builds");
 
     let ref_tok = SecretString::from("vk-old-refresh".to_owned());
-    let bad_tok = SecretString::from("bad token".to_owned());
-    let short_state = CsrfState::new("short").expect("short state");
-
-    for bad_req in [
-      RefreshTokenRequest::new(ProviderKind::VkId, &ref_tok),
-      RefreshTokenRequest::new(ProviderKind::VkId, &bad_tok).with_device_id("dev-1"),
-      RefreshTokenRequest::new(ProviderKind::VkId, &ref_tok)
-        .with_device_id("dev-1")
-        .with_state(&short_state),
-    ] {
-      assert_eq!(
-        auth.refresh_token(bad_req).await.err(),
-        Some(RathError::InvalidFlow)
-      );
-    }
-
     let refreshed = auth
       .refresh_token(
         RefreshTokenRequest::new(ProviderKind::VkId, &ref_tok)
@@ -1724,6 +1883,17 @@ mod vkid_contracts {
       .await
       .expect("VK ID refresh succeeds");
     assert_eq!(refreshed.access_token.expose_secret(), "vk-new-access");
+    assert_eq!(
+      refreshed
+        .refresh_token
+        .as_ref()
+        .map(ExposeSecret::expose_secret),
+      Some("vk-new-refresh")
+    );
+    assert_eq!(
+      refreshed.id_token.as_ref().map(ExposeSecret::expose_secret),
+      Some("vk-new-id")
+    );
     assert_eq!(refreshed.token_type, "Bearer");
     assert_eq!(refreshed.expires_in, Some(Duration::from_mins(30)));
     assert_eq!(refreshed.scopes, vec!["email", "phone"]);
@@ -1744,7 +1914,11 @@ mod vkid_contracts {
     }
 
     let without_refresh = auth
-      .refresh_token(RefreshTokenRequest::new(ProviderKind::VkId, &ref_tok).with_device_id("dev-9"))
+      .refresh_token(
+        RefreshTokenRequest::new(ProviderKind::VkId, &ref_tok)
+          .with_device_id("dev-9")
+          .with_state(&state),
+      )
       .await
       .expect("empty refresh token is absent");
     assert!(without_refresh.refresh_token.is_none());
@@ -1753,18 +1927,62 @@ mod vkid_contracts {
     let reqs = captured.lock().expect("captured lock");
     assert_eq!(reqs[0].target, "/oauth2/auth");
     let rf = reqs[0].form_pairs();
-    assert_eq!(
-      rf.get("grant_type").map(String::as_str),
-      Some("refresh_token")
-    );
-    assert_eq!(
-      rf.get("refresh_token").map(String::as_str),
-      Some("vk-old-refresh")
-    );
-    assert_eq!(rf.get("device_id").map(String::as_str), Some("dev-9"));
-    assert_eq!(rf.get("state").map(String::as_str), Some(state.as_str()));
-    assert_eq!(rf.get("ip").map(String::as_str), Some("198.51.100.7"));
-    assert_eq!(rf.get("scope").map(String::as_str), Some("email phone"));
+    assert_eq!(rf["grant_type"], "refresh_token");
+    assert_eq!(rf["refresh_token"], "vk-old-refresh");
+    assert_eq!(rf["device_id"], "dev-9");
+    assert_eq!(rf["client_id"], "51800001");
+    assert_eq!(rf["service_token"], "service-credential");
+    assert_eq!(rf["state"], state.as_str());
+    assert_eq!(rf["ip"], "198.51.100.7");
+    assert_eq!(rf["scope"], "email phone");
+  }
+
+  #[tokio::test]
+  async fn vkid_refresh_generates_a_fresh_state_and_requires_its_echo() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("loopback");
+    let addr = listener.local_addr().expect("address");
+    let server = tokio::spawn(async move {
+      let mut previous = String::new();
+      for i in 0..3 {
+        let (mut socket, _) = listener.accept().await.expect("refresh");
+        let fields = read_full_http_request(&mut socket).await.form_pairs();
+        assert!(!fields.contains_key("service_token"));
+        let state = &fields["state"];
+        assert!(
+          state.len() >= 32
+            && state
+              .bytes()
+              .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        );
+        assert_ne!(state, &previous);
+        let mut reply = json!({"access_token":"ok"});
+        match i {
+          0 => reply["state"] = json!(state),
+          1 => reply["state"] = json!(previous),
+          _ => {}
+        }
+        previous.clone_from(state);
+        socket
+          .write_all(&json_response("200 OK", &reply.to_string()))
+          .await
+          .expect("reply");
+      }
+    });
+    let auth = Rath::builder()
+      .vkid(VkIdConfig::new("51800001").with_token_url(format!("http://{addr}/token")))
+      .build()
+      .expect("VK ID builds");
+    let token = SecretString::from("vk-refresh");
+    let refresh = || RefreshTokenRequest::new(ProviderKind::VkId, &token).with_device_id("dev");
+    let tokens = auth.refresh_token(refresh()).await.expect("matching echo");
+    assert_eq!(tokens.access_token.expose_secret(), "ok");
+    for _ in 0..2 {
+      assert_eq!(
+        auth.refresh_token(refresh()).await.err(),
+        Some(RathError::InvalidFlow)
+      );
+    }
+    server.await.expect("server completes");
   }
 
   #[tokio::test]
@@ -1782,6 +2000,7 @@ mod vkid_contracts {
       json_response("202 Accepted", r#"{"response":1}"#),
       raw_response("202 Accepted", "", ""),
       raw_response("204 No Content", "", ""),
+      json_response("200 OK", "[1]"),
     ])
     .await;
 
@@ -1808,35 +2027,21 @@ mod vkid_contracts {
       Some(RathError::InvalidFlow)
     );
 
-    auth
-      .revoke_token(RevokeTokenRequest::new(ProviderKind::VkId, &acc_tok))
-      .await
-      .expect("revoke response=1 succeeds");
-    auth
-      .revoke_token(RevokeTokenRequest::new(ProviderKind::VkId, &acc_tok))
-      .await
-      .expect("revoke empty body succeeds");
+    let revoke = RevokeTokenRequest::new(ProviderKind::VkId, &acc_tok);
+    auth.revoke_token(revoke).await.expect("revoke response=1");
     assert_eq!(
-      auth
-        .revoke_token(RevokeTokenRequest::new(ProviderKind::VkId, &acc_tok))
-        .await
-        .err(),
-      Some(RathError::ProviderRejected {
-        code: None,
-        status: Some(200),
-      })
+      auth.revoke_token(revoke).await,
+      Err(RathError::InvalidProviderResponse)
     );
-    assert_eq!(
-      auth
-        .revoke_token(RevokeTokenRequest::new(ProviderKind::VkId, &acc_tok))
-        .await
-        .err(),
-      Some(RathError::ProviderRejected {
-        code: Some(OAuthErrorCode::InvalidToken),
-        status: Some(200),
-      })
-    );
-
+    for code in [None, Some(OAuthErrorCode::InvalidToken)] {
+      assert_eq!(
+        auth.revoke_token(revoke).await,
+        Err(RathError::ProviderRejected {
+          code,
+          status: Some(200)
+        })
+      );
+    }
     auth.logout_vkid(&acc_tok).await.expect("logout succeeds");
     for _ in 0..5 {
       assert_eq!(
@@ -1844,17 +2049,12 @@ mod vkid_contracts {
         Err(RathError::InvalidProviderResponse)
       );
     }
-
-    assert_eq!(
-      auth
-        .revoke_token(RevokeTokenRequest::new(ProviderKind::VkId, &acc_tok))
-        .await,
-      Err(RathError::InvalidProviderResponse)
-    );
-    auth
-      .revoke_token(RevokeTokenRequest::new(ProviderKind::VkId, &acc_tok))
-      .await
-      .expect("204 confirms revocation");
+    for _ in 0..3 {
+      assert_eq!(
+        auth.revoke_token(revoke).await,
+        Err(RathError::InvalidProviderResponse)
+      );
+    }
     server.await.expect("server completes");
 
     let reqs = captured.lock().expect("captured lock");

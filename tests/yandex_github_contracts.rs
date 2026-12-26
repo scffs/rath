@@ -811,6 +811,10 @@ mod yandex_contracts {
       MockResponse::json(r#"{"access_token":"tok"}"#),
       MockResponse::json(r#"{"error":"invalid_token"}"#),
       MockResponse::json(r#"{"access_token":"tok"}"#),
+      MockResponse::json(r#"{"id":"42","error":"invalid_token"}"#),
+      MockResponse::json(r#"{"access_token":"tok"}"#),
+      MockResponse::json(r#"{"id":"42","default_phone":["+123456789"]}"#),
+      MockResponse::json(r#"{"access_token":"tok"}"#),
       MockResponse::json("not-json"),
     ])
     .await;
@@ -828,6 +832,8 @@ mod yandex_contracts {
         code: Some(OAuthErrorCode::InvalidToken),
         status: Some(200),
       },
+      RathError::InvalidProviderResponse,
+      RathError::InvalidProviderResponse,
       RathError::InvalidProviderResponse,
     ] {
       assert_eq!(
@@ -942,6 +948,7 @@ mod yandex_contracts {
       MockResponse::json("{}"),
       MockResponse::json(""),
       MockResponse::json("not-json"),
+      MockResponse::json(r#"["ok"]"#),
     ])
     .await;
 
@@ -974,7 +981,7 @@ mod yandex_contracts {
         status: Some(200),
       })
     );
-    for _ in 0..5 {
+    for _ in 0..6 {
       assert_eq!(
         form_auth.revoke_token(req).await,
         Err(RathError::InvalidProviderResponse)
@@ -1162,13 +1169,14 @@ mod github_contracts {
   use std::time::Duration;
 
   use rath::{
-    AuthorizationStart, CallbackCode, ConfigError, CsrfState, ExchangeRequest, GithubConfig,
-    GithubPrompt, OAuthErrorCode, PkcePair, ProviderKind, Rath, RathError, RefreshTokenRequest,
-    RevokeTokenRequest,
+    AuthorizationStart, CallbackCode, ConfigError, CsrfState, ExchangeRequest, ExchangeResult,
+    GithubConfig, GithubPrompt, OAuthErrorCode, PkcePair, ProviderKind, Rath, RathError,
+    RefreshTokenRequest, RevokeTokenRequest,
   };
   use secrecy::{ExposeSecret as _, SecretString};
+  use tokio::{io::AsyncWriteExt as _, net::TcpListener};
 
-  use super::{MockResponse, MockServer, query_map};
+  use super::{MockResponse, MockServer, query_map, read_http_request};
 
   const REDIRECT_URI: &str = "https://app.example/auth/github/callback";
   const GITHUB_FULL_TOKEN_JSON: &str = r#"{
@@ -1539,6 +1547,8 @@ mod github_contracts {
       MockResponse::json(r#"{"access_token": "gho_err"}"#),
       MockResponse::json(r#"{"error": "invalid_token"}"#),
       MockResponse::json(r#"{"access_token": "gho_bad"}"#),
+      MockResponse::json(r#"{"id":42,"error":"invalid_token"}"#),
+      MockResponse::json(r#"{"access_token":"tok"}"#),
       MockResponse::json("not-json"),
     ])
     .await;
@@ -1582,6 +1592,7 @@ mod github_contracts {
         code: Some(OAuthErrorCode::InvalidToken),
         status: Some(200),
       },
+      RathError::InvalidProviderResponse,
       RathError::InvalidProviderResponse,
     ] {
       assert_eq!(
@@ -1722,46 +1733,286 @@ mod github_contracts {
     );
   }
 
-  #[tokio::test]
-  async fn github_email_pages_share_a_byte_limit_and_report_late_outages() {
-    let next = r#"<https://api.github.com/user/emails?page=2>; rel="next""#;
-    let page = format!("[{}]", " ".repeat(70_000));
-    let server = MockServer::spawn(vec![
-      MockResponse::json(GITHUB_FULL_TOKEN_JSON),
-      MockResponse::json(GITHUB_33_FIELD_USER_JSON),
-      MockResponse::json(&page).with_header("Link", next),
-      MockResponse::json(&page),
-      MockResponse::json(GITHUB_FULL_TOKEN_JSON),
-      MockResponse::json(GITHUB_33_FIELD_USER_JSON),
-      MockResponse::json("[]").with_header("Link", next),
-      MockResponse::status_json("408 Request Timeout", ""),
-    ])
-    .await;
+  async fn exchange_for_email(
+    base_url: &str,
+    config: GithubConfig,
+  ) -> Result<ExchangeResult, RathError> {
     let auth = Rath::builder()
       .github(
-        GithubConfig::new("id", "secret")
+        config
           .with_fetch_primary_email(true)
-          .with_scopes(["user:email"])
-          .with_enterprise_base_url(&server.base_url),
+          .with_enterprise_base_url(base_url),
       )
       .build()
-      .expect("build");
-    for expected in [
-      RathError::InvalidProviderResponse,
-      RathError::AuthorizationRestartRequired,
+      .expect("GitHub client");
+    auth
+      .exchange(ExchangeRequest::new(
+        &CallbackCode::Github { code: "c".into() },
+        REDIRECT_URI,
+        &CsrfState::generate(),
+        PkcePair::generate().verifier(),
+      ))
+      .await
+  }
+
+  #[tokio::test]
+  async fn github_checks_oauth_grants_on_the_profile_before_fetching_email() {
+    for (scope, grant) in [
+      ("", ""),
+      ("offline_access", "read:user"),
+      ("user:email", "repo, read:user"),
     ] {
-      let callback = CallbackCode::Github { code: "c".into() };
-      let result = auth
-        .exchange(ExchangeRequest::new(
-          &callback,
-          REDIRECT_URI,
-          &CsrfState::generate(),
-          PkcePair::generate().verifier(),
-        ))
-        .await;
-      assert_eq!(result.err(), Some(expected));
+      let server = MockServer::spawn(vec![
+        MockResponse::json(format!(r#"{{"access_token":"tok","scope":"{scope}"}}"#)),
+        MockResponse::json(r#"{"id":42,"email":"public@example.com"}"#)
+          .with_header("X-OAuth-Scopes", grant),
+      ])
+      .await;
+      let config = GithubConfig::new("id", "secret").with_scopes(["offline_access"]);
+      let result = exchange_for_email(&server.base_url, config)
+        .await
+        .expect("profile without an email grant");
+      assert_eq!(result.identity.email, None);
+      assert_eq!(result.identity.email_verified, None);
+      assert_eq!(server.finish().await.len(), 2);
     }
-    assert_eq!(server.finish().await.len(), 8);
+    let server = MockServer::spawn(vec![
+      MockResponse::json(r#"{"access_token":"tok"}"#),
+      MockResponse::json(r#"{"id":42}"#)
+        .with_header("X-OAuth-Scopes", "read:user")
+        .with_header("X-OAuth-Scopes", "repo, user:email"),
+      MockResponse::json(r#"[{"email":"primary@example.com","primary":true,"verified":true}]"#),
+    ])
+    .await;
+    let config = GithubConfig::new("id", "secret").with_scopes(["user:email"]);
+    let result = exchange_for_email(&server.base_url, config)
+      .await
+      .expect("email grant");
+    assert_eq!(
+      result.identity.email.as_deref(),
+      Some("primary@example.com")
+    );
+    assert_eq!(server.finish().await.len(), 3);
+  }
+
+  #[tokio::test]
+  async fn github_app_without_email_permission_keeps_the_profile_but_reports_outages() {
+    let denied = MockResponse::status_json("403 Forbidden", "{}");
+    let plain_denial = Some(RathError::ProviderRejected {
+      code: None,
+      status: Some(403),
+    });
+    for (config_scope, token_scope, header, response, failure) in [
+      ("offline_access", "", None, denied.clone(), None),
+      (
+        "offline_access",
+        "",
+        Some("user"),
+        denied.clone(),
+        plain_denial.clone(),
+      ),
+      (
+        "offline_access",
+        "user",
+        None,
+        denied.clone(),
+        plain_denial.clone(),
+      ),
+      (
+        "user:email",
+        "user:email",
+        None,
+        denied.clone(),
+        plain_denial,
+      ),
+      (
+        "offline_access",
+        "",
+        None,
+        denied.with_header("Retry-After", "30"),
+        Some(RathError::AuthorizationRestartRequired),
+      ),
+      (
+        "offline_access",
+        "",
+        None,
+        MockResponse::status_json("401 Unauthorized", "{}"),
+        Some(RathError::ProviderRejected {
+          code: None,
+          status: Some(401),
+        }),
+      ),
+    ] {
+      let mut profile = MockResponse::json(r#"{"id":42,"email":"public@example.com"}"#);
+      if let Some(grant) = header {
+        profile = profile.with_header("X-OAuth-Scopes", grant);
+      }
+      let server = MockServer::spawn(vec![
+        MockResponse::json(format!(
+          r#"{{"access_token":"token","scope":"{token_scope}"}}"#
+        )),
+        profile,
+        response,
+      ])
+      .await;
+      let config = GithubConfig::new("id", "secret").with_scopes([config_scope]);
+      let result = exchange_for_email(&server.base_url, config).await;
+      if let Some(error) = failure {
+        assert_eq!(result.err(), Some(error));
+      } else {
+        let user = result.expect("profile remains available").identity;
+        assert_eq!(user.subject, "42");
+        assert_eq!(user.email, None);
+        assert_eq!(user.email_verified, None);
+      }
+      assert_eq!(server.finish().await.len(), 3);
+    }
+  }
+
+  const NEXT_PAGE: &str = r#"<https://api.github.com/user/emails?page=2>; rel="next""#;
+
+  #[tokio::test]
+  async fn github_app_reports_a_denial_after_the_first_email_page() {
+    let server = MockServer::spawn(vec![
+      MockResponse::json(r#"{"access_token":"token","scope":""}"#),
+      MockResponse::json(GITHUB_33_FIELD_USER_JSON),
+      MockResponse::json("[]").with_header("Link", NEXT_PAGE),
+      MockResponse::status_json("403 Forbidden", "{}"),
+    ])
+    .await;
+    let config = GithubConfig::new("id", "secret").without_scopes();
+    let result = exchange_for_email(&server.base_url, config).await;
+    assert_eq!(
+      result.err(),
+      Some(RathError::ProviderRejected {
+        code: None,
+        status: Some(403)
+      })
+    );
+    assert_eq!(server.finish().await.len(), 4);
+  }
+
+  #[tokio::test]
+  async fn github_email_pages_share_a_byte_limit_and_report_late_outages() {
+    let page = format!("[{}]", " ".repeat(70_000));
+    for (response, expected) in [
+      (
+        MockResponse::json(&page),
+        RathError::InvalidProviderResponse,
+      ),
+      (
+        MockResponse::status_json("403 Forbidden", &page),
+        RathError::InvalidProviderResponse,
+      ),
+      (
+        MockResponse::status_json("403 Forbidden", "truncated")
+          .with_header("Content-Encoding", "gzip"),
+        RathError::AuthorizationRestartRequired,
+      ),
+      (
+        MockResponse::status_json("408 Request Timeout", ""),
+        RathError::AuthorizationRestartRequired,
+      ),
+    ] {
+      let server = MockServer::spawn(vec![
+        MockResponse::json(GITHUB_FULL_TOKEN_JSON),
+        MockResponse::json(GITHUB_33_FIELD_USER_JSON),
+        MockResponse::json(&page).with_header("Link", NEXT_PAGE),
+        response,
+      ])
+      .await;
+      let config = GithubConfig::new("id", "secret").with_scopes(["user:email"]);
+      let result = exchange_for_email(&server.base_url, config).await;
+      assert_eq!(result.err(), Some(expected));
+      assert_eq!(server.finish().await.len(), 4);
+    }
+  }
+
+  #[tokio::test]
+  async fn github_stops_when_the_smallest_next_email_page_cannot_fit() {
+    for remaining in [0, 1, 2] {
+      let page = format!("[{}]", " ".repeat(128 * 1024 - remaining - 2));
+      let mut responses = vec![
+        MockResponse::json(GITHUB_FULL_TOKEN_JSON),
+        MockResponse::json(GITHUB_33_FIELD_USER_JSON),
+        MockResponse::json(page).with_header("Link", NEXT_PAGE),
+      ];
+      if remaining == 2 {
+        responses.push(MockResponse::json("[]"));
+      }
+      let server = MockServer::spawn(responses).await;
+      let config = GithubConfig::new("id", "secret").with_scopes(["user:email"]);
+      let result = exchange_for_email(&server.base_url, config).await;
+      if remaining == 2 {
+        assert_eq!(result.expect("exactly fits").identity.email, None);
+        assert_eq!(server.finish().await.len(), 4);
+      } else {
+        assert_eq!(result.err(), Some(RathError::InvalidProviderResponse));
+        assert_eq!(server.finish().await.len(), 3);
+      }
+    }
+  }
+
+  #[tokio::test]
+  async fn github_rejects_positional_arrays_in_identity_responses() {
+    for (profile, email_page) in [
+      ("[null,42,null,null,null,null]", None),
+      (
+        GITHUB_33_FIELD_USER_JSON,
+        Some(r#"[["address@example.com",true,true]]"#),
+      ),
+      (
+        GITHUB_33_FIELD_USER_JSON,
+        Some(r#"[{"email":"primary@example.com","primary":true,"verified":true},[]]"#),
+      ),
+    ] {
+      let mut responses = vec![
+        MockResponse::json(GITHUB_FULL_TOKEN_JSON),
+        MockResponse::json(profile),
+      ];
+      if let Some(page) = email_page {
+        responses.push(MockResponse::json(page));
+      }
+      let server = MockServer::spawn(responses).await;
+      let config = GithubConfig::new("id", "secret").with_scopes(["user:email"]);
+      let result = exchange_for_email(&server.base_url, config).await;
+      assert_eq!(result.err(), Some(RathError::InvalidProviderResponse));
+      assert_eq!(
+        server.finish().await.len(),
+        if email_page.is_some() { 3 } else { 2 }
+      );
+    }
+  }
+
+  #[tokio::test]
+  async fn github_email_pages_share_one_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("loopback");
+    let base_url = format!("http://{}", listener.local_addr().expect("address"));
+    let server = tokio::spawn(async move {
+      for (delay, response) in [
+        (0, MockResponse::json(GITHUB_FULL_TOKEN_JSON)),
+        (0, MockResponse::json(GITHUB_33_FIELD_USER_JSON)),
+        (8, MockResponse::json("[]").with_header("Link", NEXT_PAGE)),
+        (8, MockResponse::json("[]")),
+      ] {
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+          .await
+          .expect("request")
+          .expect("connection");
+        read_http_request(&mut socket).await;
+        if delay > 0 {
+          tokio::time::pause();
+          tokio::time::advance(Duration::from_secs(delay)).await;
+          tokio::time::resume();
+          tokio::task::yield_now().await;
+        }
+        let _ = socket.write_all(&response.into_http_bytes()).await;
+      }
+    });
+    let config = GithubConfig::new("id", "secret").with_scopes(["user:email"]);
+    let result = exchange_for_email(&base_url, config).await;
+    server.await.expect("server completes");
+    assert_eq!(result.err(), Some(RathError::AuthorizationRestartRequired));
   }
 
   #[tokio::test]
@@ -1774,7 +2025,8 @@ mod github_contracts {
           {"email": "secondary@example.com", "primary": false, "verified": true},
           {"email": "unverified@example.com", "primary": true, "verified": false},
           {"email": "   ", "primary": true, "verified": true},
-          {"email": "primary@example.com", "primary": true, "verified": true}
+          {"email": "primary@example.com", "primary": true, "verified": true},
+          {"email": "later@example.com", "primary": true, "verified": true}
         ]"#,
       ),
       MockResponse::json(r#"{"access_token": "tok-2"}"#),

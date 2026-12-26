@@ -3,6 +3,7 @@ use std::{borrow::Cow, time::Duration};
 use reqwest::{Client, RequestBuilder, header::HeaderValue};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use tracing::warn;
 use url::Url;
 
@@ -11,8 +12,9 @@ use crate::{
   error::RathError,
   http::{
     AuthUrlParams, build_authorization_url, build_basic_auth_header, decode_oauth_200_error,
-    exchange_token, fetch_user_info, full_name, is_valid_access_token, parse_endpoint,
-    split_scopes, trim_non_empty, validate_client_id, validate_refresh_token, validate_secret,
+    decode_object, exchange_token, fetch_user_info, full_name, is_valid_access_token,
+    parse_endpoint, split_scopes, trim_non_empty, validate_client_id, validate_refresh_token,
+    validate_secret,
   },
   types::{
     AuthorizationRequest, AuthorizationStart, CallbackCode, ExchangeRequest, ExchangeResult,
@@ -219,7 +221,7 @@ impl YandexProvider {
         .get(self.user_info_url.clone())
         .header(reqwest::header::AUTHORIZATION, oauth_header)
         .header(reqwest::header::ACCEPT, JSON_ACCEPT),
-      parse_profile,
+      |body, _| parse_profile(body),
     )
     .await?;
 
@@ -321,7 +323,7 @@ struct YandexTokenResponse<'a> {
 }
 
 fn decode_token_response(encoded: &[u8]) -> Result<YandexTokenResponse<'_>, RathError> {
-  let Ok(mut token) = serde_json::from_slice::<YandexTokenResponse<'_>>(encoded) else {
+  let Ok(mut token) = decode_object::<YandexTokenResponse<'_>>(encoded) else {
     if let Some(error) = decode_oauth_200_error(ProviderKind::Yandex, encoded) {
       return Err(error);
     }
@@ -363,8 +365,7 @@ struct YandexRevokeResponse<'a> {
 }
 
 fn validate_revoke_response(encoded: &[u8]) -> Result<(), RathError> {
-  let response: YandexRevokeResponse<'_> =
-    serde_json::from_slice(encoded).map_err(|_| RathError::InvalidProviderResponse)?;
+  let response: YandexRevokeResponse<'_> = decode_object(encoded)?;
   if response.error.is_some() {
     return Err(
       decode_oauth_200_error(ProviderKind::Yandex, encoded)
@@ -383,7 +384,8 @@ struct YandexPhone {
 }
 
 #[derive(Deserialize)]
-struct YandexProfile {
+struct YandexProfile<'a> {
+  error: Option<serde::de::IgnoredAny>,
   id: Option<String>,
   login: Option<String>,
   display_name: Option<String>,
@@ -394,12 +396,12 @@ struct YandexProfile {
   #[serde(default)]
   is_avatar_empty: Option<bool>,
   default_email: Option<String>,
-  default_phone: Option<YandexPhone>,
+  #[serde(borrow)]
+  default_phone: Option<&'a RawValue>,
 }
 
 fn parse_profile(encoded: &[u8]) -> Result<VerifiedIdentity, RathError> {
-  let profile: YandexProfile =
-    serde_json::from_slice(encoded).map_err(|_| RathError::InvalidProviderResponse)?;
+  let profile: YandexProfile<'_> = decode_object(encoded)?;
   let Some(subject) = trim_non_empty(profile.id) else {
     if let Some(err) = decode_oauth_200_error(ProviderKind::Yandex, encoded) {
       return Err(err);
@@ -407,6 +409,9 @@ fn parse_profile(encoded: &[u8]) -> Result<VerifiedIdentity, RathError> {
     return Err(RathError::InvalidIdentity);
   };
 
+  if profile.error.is_some() {
+    return Err(RathError::InvalidProviderResponse);
+  }
   let username = trim_non_empty(profile.login);
   let display_name = trim_non_empty(profile.display_name)
     .or_else(|| trim_non_empty(profile.real_name))
@@ -422,6 +427,8 @@ fn parse_profile(encoded: &[u8]) -> Result<VerifiedIdentity, RathError> {
   let email = trim_non_empty(profile.default_email);
   let phone = profile
     .default_phone
+    .map(|raw| decode_object::<YandexPhone>(raw.get().as_bytes()))
+    .transpose()?
     .and_then(|phone| trim_non_empty(phone.number));
 
   Ok(VerifiedIdentity {

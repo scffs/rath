@@ -355,7 +355,8 @@ pub struct AuthorizationRequest<'a> {
   pub nonce: Option<&'a Nonce>,
   /// Optional per-request scope override replacing the provider's configured scopes.
   pub scopes: Option<&'a [&'a str]>,
-  /// Extra query parameters. These cannot override protocol fields or options already set by the provider.
+  /// Extra query parameters cannot override protocol fields or configured provider options.
+  /// Supply each name once (except `resource`) and keep token credentials out of redirects.
   pub extra_params: &'a [(&'a str, &'a str)],
 }
 
@@ -503,7 +504,7 @@ pub enum CallbackOutcome {
     /// Returned CSRF `state` token to compare against your stored flow state.
     state: CsrfState,
   },
-  /// The user denied consent (`error=access_denied`).
+  /// The user denied consent. VK ID uses `access_denied` for account restrictions instead.
   Denied {
     /// Optional human-readable description returned by the provider.
     description: Option<String>,
@@ -619,14 +620,16 @@ where
       .map(|d| d.as_ref().trim())
       .filter(|s| !s.is_empty())
       .map(str::to_owned);
-    return Ok(if parsed == OAuthErrorCode::AccessDenied {
-      CallbackOutcome::Denied { description }
-    } else {
-      CallbackOutcome::ProviderError {
-        code: parsed,
-        description,
-      }
-    });
+    return Ok(
+      if parsed == OAuthErrorCode::AccessDenied && provider != ProviderKind::VkId {
+        CallbackOutcome::Denied { description }
+      } else {
+        CallbackOutcome::ProviderError {
+          code: parsed,
+          description,
+        }
+      },
+    );
   }
 
   let code = code
@@ -781,7 +784,7 @@ pub struct RefreshTokenRequest<'a> {
   pub refresh_token: &'a SecretString,
   /// Required VK ID `device_id` when refreshing VK ID tokens.
   pub device_id: Option<&'a str>,
-  /// Optional CSRF `state` echoed by VK ID on refresh.
+  /// VK ID checks the echoed `state` on every refresh. A fresh value is generated when omitted.
   pub state: Option<&'a CsrfState>,
   /// Optional end-user IP address for confidential VK ID refresh requests.
   pub client_ip: Option<&'a str>,
