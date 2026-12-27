@@ -263,7 +263,7 @@ impl JwksFetcher for HttpJwksFetcher {
     // Limit the whole download even when the shared client has no timeout.
     finish_before(
       time::Instant::now() + PROVIDER_REQUEST_TIMEOUT,
-      self.fetch_document(etag),
+      pin!(self.fetch_document(etag)),
     )
     .await
     .unwrap_or(Err(JwksFetchError::Unavailable))
@@ -343,47 +343,65 @@ impl JwksResolver {
       return Err(RathError::InvalidIdentity);
     }
 
-    let (generation, started_at, queue) = {
+    // Take an idle refresh permit while the cache view is current. No
+    // transport callbacks or waits for the permit run under the cache lock.
+    let queue;
+    let (generation, started_at, ready) = {
       let mut cache = self.cache.lock().await;
       let now = clock_now();
       if let Some(result) = cache.fresh_lookup(key_id, expected_algorithm, now) {
         return result;
       }
-      (cache.generation, now, cache.join_refresh())
+      if cache.refresh_error.is_some() && cache.active_backoff(now).is_some() {
+        return cache.result_after_shared_refresh(key_id, expected_algorithm, now);
+      }
+      queue = cache.join_refresh();
+      let ready = queue
+        .try_lock()
+        .ok()
+        .map(|permit| (permit, cache.etag.clone(), cache.ttl));
+      (cache.generation, now, ready)
     };
 
-    // Only refreshes serialize behind the network call; valid cached keys do
-    // not wait for an unrelated key ID to be fetched.
     let timeout = self.fetcher.refresh_timeout();
+    if timeout == Some(Duration::ZERO) {
+      return self
+        .cache
+        .lock()
+        .await
+        .last_known_good(key_id, expected_algorithm, clock_now());
+    }
     let queued_at = time::Instant::now();
     let deadline = timeout.and_then(|limit| queued_at.checked_add(limit));
-    let (permit, queued) = match (queue.try_lock(), deadline) {
-      (Ok(guard), _) => (Some(guard), false),
-      (Err(_), Some(end)) => (time::timeout_at(end, queue.lock()).await.ok(), true),
-      (Err(_), None) => (Some(queue.lock().await), true),
-    };
-    let mut cache = self.cache.lock().await;
-    let checked_at = clock_now();
+    let queued = ready.is_none();
+    let (mut pending, mut etag, ttl) = if let Some(ready) = ready {
+      ready
+    } else {
+      let permit = match deadline {
+        Some(end) => time::timeout_at(end, queue.lock()).await.ok(),
+        None => Some(queue.lock().await),
+      };
+      let mut cache = self.cache.lock().await;
+      let checked_at = clock_now();
+      if let Some(result) = cache.fresh_lookup(key_id, expected_algorithm, checked_at) {
+        return result;
+      }
 
-    if let Some(result) = cache.fresh_lookup(key_id, expected_algorithm, checked_at) {
-      return result;
-    }
-
-    // A ready transfer may finish on the deadline. Starting a new one
-    // requires time left in both the resolver and Tokio budgets.
-    let waited = checked_at.saturating_duration_since(started_at);
-    let elapsed = deadline.map_or(waited, |_| waited.max(queued_at.elapsed()));
-    let limit = timeout.unwrap_or(PROVIDER_REQUEST_TIMEOUT);
-    let permit =
-      permit.filter(|pending| elapsed < limit || (elapsed == limit && pending.is_some()));
-
-    if cache.can_share_refresh(generation, checked_at, permit.is_none()) {
-      return cache.result_after_shared_refresh(key_id, expected_algorithm, checked_at);
-    }
-    let Some(mut pending) = permit else {
-      return cache
-        .last_known_good(key_id, expected_algorithm, checked_at)
-        .ok_or(RathError::ProviderUnavailable);
+      // A ready transfer may finish on the deadline. Starting a new one
+      // requires time left in both the resolver and Tokio budgets.
+      let permit = permit.filter(|pending| {
+        let waited = checked_at.saturating_duration_since(started_at);
+        let elapsed = deadline.map_or(waited, |_| waited.max(queued_at.elapsed()));
+        let limit = timeout.unwrap_or(PROVIDER_REQUEST_TIMEOUT);
+        elapsed < limit || (elapsed == limit && pending.is_some())
+      });
+      if cache.can_share_refresh(generation, checked_at, permit.is_none()) {
+        return cache.result_after_shared_refresh(key_id, expected_algorithm, checked_at);
+      }
+      let Some(permit) = permit else {
+        return cache.last_known_good(key_id, expected_algorithm, checked_at);
+      };
+      (permit, cache.etag.clone(), cache.ttl)
     };
 
     // Keep an ordinary refresh on the stack. Only a queued caller with a
@@ -397,40 +415,40 @@ impl JwksResolver {
         deadline: end,
         request: Box::pin(Self::refresh_document(
           self.fetcher.clone(),
-          cache.etag.clone(),
-          cache.ttl,
+          etag.take(),
+          ttl,
         )),
       });
     }
     let fetch = if let Some(download) = pending.as_mut() {
-      drop(cache);
-      let until = deadline.map_or(download.deadline, |own| own.min(download.deadline));
-      // Leave the future in the queue while polling it. Dropping this
-      // caller must not cancel a download another waiter can still finish.
-      let result = match finish_before(until, &mut download.request).await {
-        Some(response) => response,
-        None if until < download.deadline => {
-          let cache = self.cache.lock().await;
-          return cache
-            .last_known_good(key_id, expected_algorithm, clock_now())
-            .ok_or(RathError::ProviderUnavailable);
-        }
-        None => Err(JwksFetchError::Unavailable),
-      };
-      *pending = None;
+      // Keep the transfer in its slot until complete so cancelling the
+      // current caller cannot interrupt another waiter's download.
+      let result = download.finish_for(deadline).await;
+      if result.is_some() {
+        *pending = None;
+      }
       result
     } else {
-      let refresh = Self::refresh_document(self.fetcher.clone(), cache.etag.clone(), cache.ttl);
-      drop(cache);
-      match deadline {
-        Some(end) => finish_before(end, refresh)
+      let refresh = Self::refresh_document(self.fetcher.clone(), etag, ttl);
+      Some(match deadline {
+        Some(end) => finish_before(end, pin!(refresh))
           .await
           .unwrap_or(Err(JwksFetchError::Unavailable)),
         None => refresh.await,
-      }
+      })
     };
     let mut cache = self.cache.lock().await;
-    cache.apply_fetch(key_id, expected_algorithm, fetch, clock_now())
+    let now = clock_now();
+    let Some(fetch) = fetch else {
+      return cache.last_known_good(key_id, expected_algorithm, now);
+    };
+    let result = cache.apply_fetch(key_id, expected_algorithm, fetch, now);
+    // Only the last caller can return an empty queue for reuse. New callers
+    // must acquire the cache lock first, so none can join during this check.
+    if Arc::strong_count(&queue) == 1 {
+      cache.idle_queue = Some(Arc::clone(&queue));
+    }
+    result
   }
 
   async fn refresh_document(
@@ -482,10 +500,27 @@ struct Download {
   request: Pin<Box<dyn Future<Output = Result<Refresh, JwksFetchError>> + Send>>,
 }
 
+impl Download {
+  // None means only this caller ran out of time. A transport timeout,
+  // like any complete response, is shared and ends the download.
+  async fn finish_for(
+    &mut self,
+    deadline: Option<time::Instant>,
+  ) -> Option<Result<Refresh, JwksFetchError>> {
+    let until = deadline.map_or(self.deadline, |own| own.min(self.deadline));
+    match finish_before(until, self.request.as_mut()).await {
+      None if until == self.deadline => Some(Err(JwksFetchError::Unavailable)),
+      response => response,
+    }
+  }
+}
+
 // A ready response wins a tie with its timer, but a delayed task can also
 // be polled after both became ready. Never poll a transfer past its deadline.
-async fn finish_before<T>(deadline: time::Instant, request: impl Future<Output = T>) -> Option<T> {
-  let mut request = pin!(request);
+async fn finish_before<T>(
+  deadline: time::Instant,
+  mut request: Pin<&mut (impl Future<Output = T> + ?Sized)>,
+) -> Option<T> {
   let checked = poll_fn(|cx| {
     if time::Instant::now() > deadline {
       return Poll::Ready(None);
@@ -514,6 +549,7 @@ struct CachedKey {
 struct JwksCache {
   // The last caller leaving the queue drops any unfinished network request.
   refresh: Weak<Mutex<Option<Download>>>,
+  idle_queue: Option<Arc<Mutex<Option<Download>>>>,
   keys: HashMap<String, CachedKey>,
   rejected_keys: HashMap<String, RathError>,
   etag: Option<String>,
@@ -529,11 +565,15 @@ struct JwksCache {
 
 impl JwksCache {
   fn join_refresh(&mut self) -> Arc<Mutex<Option<Download>>> {
-    self.refresh.upgrade().unwrap_or_else(|| {
-      let queue = Arc::new(Mutex::new(None));
-      self.refresh = Arc::downgrade(&queue);
-      queue
-    })
+    self
+      .idle_queue
+      .take()
+      .or_else(|| self.refresh.upgrade())
+      .unwrap_or_else(|| {
+        let queue = Arc::new(Mutex::new(None));
+        self.refresh = Arc::downgrade(&queue);
+        queue
+      })
   }
 
   fn is_fresh(&self, now: Instant) -> bool {
@@ -597,18 +637,14 @@ impl JwksCache {
     key_id: &str,
     expected_algorithm: Option<Algorithm>,
     now: Instant,
-  ) -> Option<Arc<DecodingKey>> {
+  ) -> Result<Arc<DecodingKey>, RathError> {
     self
-      .stale_until
-      .is_some_and(|stale_until| now <= stale_until)
-      .then(|| {
-        self
-          .keys
-          .get(key_id)
-          .filter(|cached| expected_algorithm.is_none_or(|alg| cached.algorithm == alg))
-          .map(|cached| Arc::clone(&cached.key))
-      })
-      .flatten()
+      .keys
+      .get(key_id)
+      .filter(|_| self.stale_until.is_some_and(|until| now <= until))
+      .filter(|cached| expected_algorithm.is_none_or(|alg| cached.algorithm == alg))
+      .map(|cached| Arc::clone(&cached.key))
+      .ok_or(RathError::ProviderUnavailable)
   }
 
   fn can_share_refresh(&self, generation: u64, now: Instant, timed_out: bool) -> bool {
@@ -631,13 +667,7 @@ impl JwksCache {
     match self.refresh_error.as_ref() {
       Some(RathError::ProviderUnavailable) => self
         .last_known_good(key_id, expected_algorithm, now)
-        .map_or_else(
-          || Err(RathError::ProviderUnavailable),
-          |key| {
-            warn!("Using bounded last-known-good JWKS signing key");
-            Ok(key)
-          },
-        ),
+        .inspect(|_| warn!("Using bounded last-known-good JWKS signing key")),
       Some(error) => Err(error.clone()),
       None => self
         .lookup_key(key_id, expected_algorithm)

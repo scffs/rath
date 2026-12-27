@@ -1013,6 +1013,43 @@ impl JwksFetcher for SlowFetcher {
 }
 
 #[tokio::test(start_paused = true)]
+async fn zero_budget_cannot_start_even_an_immediate_refresh() {
+  let mut fetcher = BarrierFetcher::new(
+    1,
+    vec![Ok(JwksFetch::Modified {
+      encoded: jwks_bytes(&["k"]),
+      max_age: None,
+      etag: None,
+    })],
+  );
+  fetcher.timeout = Some(Duration::ZERO);
+  let resolver = JwksResolver::new(Arc::new(fetcher));
+  assert_eq!(
+    resolver.resolve("k").await.err(),
+    Some(RathError::ProviderUnavailable)
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_caller_cannot_resume_a_download_abandoned_by_every_waiter() {
+  let resolver = JwksResolver::new(Arc::new(SlowFetcher {
+    latency_ms: 700,
+    policy: JwksCachePolicy::NoStore,
+  }));
+  let (first, short) = tokio::join!(biased; resolver.resolve("k"), resolver.resolve("k"));
+  first.expect("the first download fits");
+  assert_eq!(short.err(), Some(RathError::ProviderUnavailable));
+
+  // The abandoned transfer would finish at 1400 ms. A new caller at
+  // 1000 ms must wait for its own response at 1700 ms.
+  let mut next = std::pin::pin!(resolver.resolve("k"));
+  poll_pending(next.as_mut());
+  tokio::time::advance(Duration::from_millis(500)).await;
+  poll_pending(next.as_mut());
+  next.await.expect("a new download has a full budget");
+}
+
+#[tokio::test(start_paused = true)]
 async fn short_waiter_deadlines_cannot_starve_later_logins() {
   for (latency_ms, policy) in [
     (310, JwksCachePolicy::NoStore),
