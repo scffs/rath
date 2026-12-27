@@ -1146,6 +1146,50 @@ async fn a_ready_download_is_accepted_at_its_deadline_but_not_after() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_ready_transfer_can_be_claimed_at_the_waiters_deadline() {
+  for (clock_ms, elapsed_ms, expected_error) in [
+    (999, 999, None),
+    (1000, 1000, None),
+    (1001, 999, Some(RathError::ProviderUnavailable)),
+    (999, 1001, Some(RathError::ProviderUnavailable)),
+  ] {
+    let clock = Arc::new(ManualClock::new(Instant::now()));
+    let resolver = JwksResolver::with_clock(
+      Arc::new(SlowFetcher {
+        latency_ms: 650,
+        policy: JwksCachePolicy::NoStore,
+      }),
+      clock.clone(),
+    );
+    let mut owner = Box::pin(resolver.resolve("k"));
+    let mut short = std::pin::pin!(resolver.resolve("k"));
+    let mut next = std::pin::pin!(resolver.resolve("k"));
+    poll_pending(owner.as_mut());
+    poll_pending(short.as_mut());
+    tokio::time::advance(Duration::from_millis(100)).await;
+    let arrival = tokio::time::Instant::now();
+    poll_pending(next.as_mut());
+    tokio::time::advance(Duration::from_millis(300)).await;
+    drop(owner);
+    poll_pending(short.as_mut());
+    assert_eq!(short.await.err(), Some(RathError::ProviderUnavailable));
+
+    // The transfer is ready at 1050 ms. The next waiter gets its first
+    // chance to finish it just before, at, or after its 1100 ms deadline.
+    clock.advance(Duration::from_millis(clock_ms));
+    let remaining = Duration::from_millis(elapsed_ms)
+      .checked_sub(arrival.elapsed())
+      .expect("waiter has not resumed yet");
+    tokio::time::advance(remaining).await;
+    assert_eq!(
+      next.await.err(),
+      expected_error,
+      "{clock_ms}/{elapsed_ms} ms"
+    );
+  }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_shortened_download_uses_the_fallback_window_at_timeout() {
   for (elapsed, algorithm, eligible) in [
     (1, Algorithm::RS256, true),

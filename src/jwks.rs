@@ -369,11 +369,13 @@ impl JwksResolver {
       return result;
     }
 
-    // Tokio may grant the lock and expire the timer in the same poll.
-    let expired = checked_at.saturating_duration_since(started_at)
-      >= timeout.unwrap_or(PROVIDER_REQUEST_TIMEOUT)
-      || deadline.is_some_and(|end| time::Instant::now() >= end);
-    let permit = permit.filter(|_| !expired);
+    // A ready transfer may finish on the deadline. Starting a new one
+    // requires time left in both the resolver and Tokio budgets.
+    let waited = checked_at.saturating_duration_since(started_at);
+    let elapsed = deadline.map_or(waited, |_| waited.max(queued_at.elapsed()));
+    let limit = timeout.unwrap_or(PROVIDER_REQUEST_TIMEOUT);
+    let permit =
+      permit.filter(|pending| elapsed < limit || (elapsed == limit && pending.is_some()));
 
     if cache.can_share_refresh(generation, checked_at, permit.is_none()) {
       return cache.result_after_shared_refresh(key_id, expected_algorithm, checked_at);
