@@ -1114,7 +1114,7 @@ mod vkid_contracts {
   };
 
   fn valid_vkid_state() -> CsrfState {
-    CsrfState::new("vkid_state_0123456789abcdef_ABCDEF").expect("34-char VK ID state")
+    CsrfState::new("vkid_state_0123456789abcdef_ABCD").expect("32-char VK ID state")
   }
 
   #[test]
@@ -1172,7 +1172,7 @@ mod vkid_contracts {
       );
     }
 
-    let short_state = CsrfState::new("short-state-under-32").expect("generic state");
+    let short_state = CsrfState::new("a".repeat(31)).expect("generic state");
     let bad_chars_state =
       CsrfState::new("vkid.state.with.dots.over.thirty.two.chars").expect("generic state");
     for bad in [&short_state, &bad_chars_state] {

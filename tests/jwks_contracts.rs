@@ -978,6 +978,12 @@ async fn serve_delayed_documents<const N: usize>(
   }
 }
 
+#[track_caller]
+fn poll_pending(future: std::pin::Pin<&mut impl Future>) {
+  let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+  assert!(future.poll(&mut context).is_pending());
+}
+
 struct SlowFetcher {
   latency_ms: u64,
   policy: JwksCachePolicy,
@@ -1057,19 +1063,18 @@ async fn arrivals_around_a_shortened_download_keep_their_own_budget() {
     }));
     let mut owner = std::pin::pin!(resolver.resolve("k"));
     let mut next = std::pin::pin!(resolver.resolve("k"));
-    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-    assert!(owner.as_mut().poll(&mut context).is_pending());
-    assert!(next.as_mut().poll(&mut context).is_pending());
+    poll_pending(owner.as_mut());
+    poll_pending(next.as_mut());
 
     tokio::time::advance(Duration::from_millis(arrival)).await;
     let mut early = std::pin::pin!(resolver.resolve("k"));
-    assert!(early.as_mut().poll(&mut context).is_pending());
+    poll_pending(early.as_mut());
     tokio::time::advance(Duration::from_millis(750 - arrival)).await;
     owner.await.expect("first download fits");
-    assert!(next.as_mut().poll(&mut context).is_pending());
+    poll_pending(next.as_mut());
     tokio::time::advance(Duration::from_millis(100)).await;
     let mut later = std::pin::pin!(resolver.resolve("k"));
-    assert!(later.as_mut().poll(&mut context).is_pending());
+    poll_pending(later.as_mut());
 
     assert_eq!(next.await.err(), Some(RathError::ProviderUnavailable));
     // The download started at 750 ms. At 1 s the next waiter only needs
@@ -1083,16 +1088,104 @@ async fn arrivals_around_a_shortened_download_keep_their_own_budget() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_delayed_refresh_owner_cannot_accept_a_late_download() {
+async fn cancelling_the_next_waiter_preserves_the_download_for_remaining_callers() {
   let resolver = JwksResolver::new(Arc::new(SlowFetcher {
-    latency_ms: 1150,
-    policy: JwksCachePolicy::Standard,
+    latency_ms: 700,
+    policy: JwksCachePolicy::NoStore,
   }));
   let mut owner = std::pin::pin!(resolver.resolve("k"));
-  let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-  assert!(owner.as_mut().poll(&mut context).is_pending());
-  tokio::time::advance(Duration::from_millis(1200)).await;
-  assert_eq!(owner.await.err(), Some(RathError::ProviderUnavailable));
+  let mut short = std::pin::pin!(resolver.resolve("k"));
+  let mut cancelled = Box::pin(resolver.resolve("k"));
+  let mut last = std::pin::pin!(resolver.resolve("k"));
+  poll_pending(owner.as_mut());
+  tokio::time::advance(Duration::from_millis(100)).await;
+  poll_pending(short.as_mut());
+  tokio::time::advance(Duration::from_millis(200)).await;
+  poll_pending(cancelled.as_mut());
+  tokio::time::advance(Duration::from_millis(150)).await;
+  poll_pending(last.as_mut());
+
+  owner.await.expect("first download");
+  assert_eq!(short.await.err(), Some(RathError::ProviderUnavailable));
+  poll_pending(cancelled.as_mut());
+  tokio::time::advance(Duration::from_millis(100)).await;
+  drop(cancelled);
+  last
+    .await
+    .expect("the second download still fits the last caller's deadline");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ready_download_is_accepted_at_its_deadline_but_not_after() {
+  for (elapsed_ms, expected_error) in [(1000, None), (1001, Some(RathError::ProviderUnavailable))] {
+    let mut fetcher = BarrierFetcher::new(
+      0,
+      vec![Ok(JwksFetch::Modified {
+        encoded: jwks_bytes(&["k"]),
+        max_age: None,
+        etag: None,
+      })],
+    );
+    fetcher.timeout = Some(Duration::from_secs(1));
+    let fetcher = Arc::new(fetcher);
+    let resolver = JwksResolver::new(fetcher.clone());
+    let mut pending = std::pin::pin!(resolver.resolve("k"));
+    poll_pending(pending.as_mut());
+
+    // Make the response ready in the same poll that advances the clock,
+    // before Tokio has a chance to wake registered timers.
+    let ((), result) = tokio::join!(biased;
+      tokio::time::advance(Duration::from_millis(elapsed_ms)),
+      async {
+        fetcher.release.notify_one();
+        pending.await
+      }
+    );
+    assert_eq!(result.err(), expected_error, "{elapsed_ms} ms");
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shortened_download_uses_the_fallback_window_at_timeout() {
+  for (elapsed, algorithm, eligible) in [
+    (1, Algorithm::RS256, true),
+    (2, Algorithm::RS256, false),
+    (1, Algorithm::ES256, false),
+  ] {
+    let clock = Arc::new(ManualClock::new(Instant::now()));
+    let resolver = JwksResolver::with_clock(
+      Arc::new(SlowFetcher {
+        latency_ms: 700,
+        policy: JwksCachePolicy::Standard,
+      }),
+      clock.clone(),
+    );
+    let original = resolver.resolve("k").await.expect("initial key");
+    clock.advance((DEFAULT_TTL + LKG_TTL).saturating_sub(Duration::from_secs(1)));
+
+    let mut owner = Box::pin(resolver.resolve("k"));
+    let mut short = std::pin::pin!(resolver.resolve_for_algorithm("k", algorithm));
+    poll_pending(owner.as_mut());
+    poll_pending(short.as_mut());
+    tokio::time::advance(Duration::from_millis(650)).await;
+    drop(owner);
+    poll_pending(short.as_mut());
+    clock.advance(Duration::from_secs(elapsed));
+    let mut last = std::pin::pin!(resolver.resolve("k"));
+    poll_pending(last.as_mut());
+
+    let result = short.await;
+    if eligible {
+      assert!(Arc::ptr_eq(
+        &original,
+        &result.expect("last eligible instant")
+      ));
+    } else {
+      assert_eq!(result.err(), Some(RathError::ProviderUnavailable));
+    }
+    let fresh = last.await.expect("remaining caller finishes the refresh");
+    assert!(!Arc::ptr_eq(&original, &fresh));
+  }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1104,16 +1197,15 @@ async fn passing_a_download_to_another_waiter_does_not_extend_its_deadline() {
     }));
     let mut owner = Box::pin(resolver.resolve("k"));
     let mut first = std::pin::pin!(resolver.resolve("k"));
-    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-    assert!(owner.as_mut().poll(&mut context).is_pending());
-    assert!(first.as_mut().poll(&mut context).is_pending());
+    poll_pending(owner.as_mut());
+    poll_pending(first.as_mut());
     tokio::time::advance(Duration::from_millis(400)).await;
     drop(owner);
-    assert!(first.as_mut().poll(&mut context).is_pending());
+    poll_pending(first.as_mut());
 
     tokio::time::advance(Duration::from_millis(200)).await;
     let mut second = std::pin::pin!(resolver.resolve("k"));
-    assert!(second.as_mut().poll(&mut context).is_pending());
+    poll_pending(second.as_mut());
     assert_eq!(first.await.err(), Some(RathError::ProviderUnavailable));
     // The download started at 400 ms and must end by 1400 ms. The second
     // caller has until 1600 ms, after the provider would have replied.
@@ -1145,8 +1237,7 @@ async fn the_next_waiter_finishes_one_http_download_and_selects_its_own_key() {
       .expect("connection");
     let _ = socket.read(&mut [0; 1024]).await.expect("request headers");
     let mut later = std::pin::pin!(resolver.resolve("rotated"));
-    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-    assert!(later.as_mut().poll(&mut context).is_pending());
+    poll_pending(later.as_mut());
 
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(8)).await;
@@ -1221,9 +1312,8 @@ async fn a_cancelled_custom_refresh_does_not_restart_expired_waiters() {
     let resolver = JwksResolver::with_clock(fetcher, clock.clone());
     let mut owner = Box::pin(resolver.resolve("k"));
     let mut waiter = std::pin::pin!(resolver.resolve("k"));
-    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-    assert!(owner.as_mut().poll(&mut context).is_pending());
-    assert!(waiter.as_mut().poll(&mut context).is_pending());
+    poll_pending(owner.as_mut());
+    poll_pending(waiter.as_mut());
     clock.advance(Duration::from_secs(delay));
     drop(owner);
     assert_eq!(waiter.await.err(), expected);
@@ -1247,9 +1337,8 @@ async fn timed_out_waiters_keep_eligible_keys_in_both_cancellation_orders() {
     let key = resolver.resolve("k").await.expect("initial key");
     let mut owner = Box::pin(resolver.resolve("k"));
     let mut waiter = std::pin::pin!(resolver.resolve("k"));
-    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-    assert!(owner.as_mut().poll(&mut context).is_pending());
-    assert!(waiter.as_mut().poll(&mut context).is_pending());
+    poll_pending(owner.as_mut());
+    poll_pending(waiter.as_mut());
 
     let elapsed = Duration::from_secs(2);
     clock.advance(elapsed);
@@ -1275,7 +1364,7 @@ async fn expired_waiter_observes_an_invalid_document_instead_of_using_a_stale_ke
       Err(JwksFetchError::InvalidResponse),
     ],
   );
-  fetcher.timeout = Some(Duration::from_secs(1));
+  fetcher.timeout = Some(Duration::from_secs(10));
   let fetcher = Arc::new(fetcher);
   let clock = Arc::new(ManualClock::new(Instant::now()));
   let resolver = JwksResolver::with_clock(fetcher.clone(), clock.clone());
@@ -1284,15 +1373,14 @@ async fn expired_waiter_observes_an_invalid_document_instead_of_using_a_stale_ke
   let mut owner = std::pin::pin!(resolver.resolve("k"));
   let mut first = std::pin::pin!(resolver.resolve("k"));
   let mut last = std::pin::pin!(resolver.resolve("k"));
-  let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-  assert!(owner.as_mut().poll(&mut context).is_pending());
-  assert!(first.as_mut().poll(&mut context).is_pending());
-  assert!(last.as_mut().poll(&mut context).is_pending());
+  poll_pending(owner.as_mut());
+  poll_pending(first.as_mut());
+  poll_pending(last.as_mut());
 
   fetcher.release.notify_one();
   assert_eq!(owner.await.err(), Some(RathError::InvalidProviderResponse));
   // The next waiter owns the permit but has not yet been scheduled.
-  tokio::time::advance(Duration::from_secs(2)).await;
+  tokio::time::advance(Duration::from_secs(10)).await;
   assert_eq!(last.await.err(), Some(RathError::InvalidProviderResponse));
   clock.advance(FAILURE_BACKOFF);
   assert_eq!(first.await.err(), Some(RathError::InvalidProviderResponse));

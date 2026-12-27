@@ -386,31 +386,37 @@ impl JwksResolver {
 
     // Keep an ordinary refresh on the stack. Only a queued caller with a
     // shortened budget may need to pass its download to the next waiter.
-    let queued_download = pending.take().or_else(|| {
-      let limit = timeout.filter(|_| queued)?;
-      Some(Download {
-        deadline: time::Instant::now().checked_add(limit)?,
+    if pending.is_none()
+      && let Some(end) = timeout
+        .filter(|_| queued)
+        .and_then(|limit| time::Instant::now().checked_add(limit))
+    {
+      *pending = Some(Download {
+        deadline: end,
         request: Box::pin(Self::refresh_document(
           self.fetcher.clone(),
           cache.etag.clone(),
           cache.ttl,
         )),
-      })
-    });
-    let fetch = if let Some(mut download) = queued_download {
+      });
+    }
+    let fetch = if let Some(download) = pending.as_mut() {
       drop(cache);
       let until = deadline.map_or(download.deadline, |own| own.min(download.deadline));
-      match finish_before(until, &mut download.request).await {
+      // Leave the future in the queue while polling it. Dropping this
+      // caller must not cancel a download another waiter can still finish.
+      let result = match finish_before(until, &mut download.request).await {
         Some(response) => response,
         None if until < download.deadline => {
-          *pending = Some(download);
           let cache = self.cache.lock().await;
           return cache
             .last_known_good(key_id, expected_algorithm, clock_now())
             .ok_or(RathError::ProviderUnavailable);
         }
         None => Err(JwksFetchError::Unavailable),
-      }
+      };
+      *pending = None;
+      result
     } else {
       let refresh = Self::refresh_document(self.fetcher.clone(), cache.etag.clone(), cache.ttl);
       drop(cache);
@@ -474,18 +480,19 @@ struct Download {
   request: Pin<Box<dyn Future<Output = Result<Refresh, JwksFetchError>> + Send>>,
 }
 
-// A task may resume with both the response and timer ready. Poll the timer
-// first so a delayed caller cannot accept a response past the deadline.
+// A ready response wins a tie with its timer, but a delayed task can also
+// be polled after both became ready. Never poll a transfer past its deadline.
 async fn finish_before<T>(deadline: time::Instant, request: impl Future<Output = T>) -> Option<T> {
-  let mut timer = pin!(time::sleep_until(deadline));
   let mut request = pin!(request);
-  poll_fn(|cx| {
-    if timer.as_mut().poll(cx).is_ready() {
+  let checked = poll_fn(|cx| {
+    if time::Instant::now() > deadline {
       return Poll::Ready(None);
     }
     request.as_mut().poll(cx).map(Some)
-  })
-  .await
+  });
+  time::timeout_at(deadline, checked)
+    .await
+    .unwrap_or_default()
 }
 
 struct Refresh {
