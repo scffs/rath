@@ -363,46 +363,44 @@ impl JwksResolver {
       (cache.generation, now, ready)
     };
 
-    let timeout = self.fetcher.refresh_timeout();
-    if timeout == Some(Duration::ZERO) {
-      return self
-        .cache
-        .lock()
-        .await
-        .last_known_good(key_id, expected_algorithm, clock_now());
-    }
     let queued_at = time::Instant::now();
+    let timeout = self.fetcher.refresh_timeout();
     let deadline = timeout.and_then(|limit| queued_at.checked_add(limit));
-    let queued = ready.is_none();
-    let (mut pending, mut etag, ttl) = if let Some(ready) = ready {
-      ready
-    } else {
-      let permit = match deadline {
-        Some(end) => time::timeout_at(end, queue.lock()).await.ok(),
-        None => Some(queue.lock().await),
-      };
-      let mut cache = self.cache.lock().await;
-      let checked_at = clock_now();
-      if let Some(result) = cache.fresh_lookup(key_id, expected_algorithm, checked_at) {
-        return result;
-      }
-
-      // A ready transfer may finish on the deadline. Starting a new one
-      // requires time left in both the resolver and Tokio budgets.
-      let permit = permit.filter(|pending| {
-        let waited = checked_at.saturating_duration_since(started_at);
-        let elapsed = deadline.map_or(waited, |_| waited.max(queued_at.elapsed()));
-        let limit = timeout.unwrap_or(PROVIDER_REQUEST_TIMEOUT);
-        elapsed < limit || (elapsed == limit && pending.is_some())
-      });
-      if cache.can_share_refresh(generation, checked_at, permit.is_none()) {
-        return cache.result_after_shared_refresh(key_id, expected_algorithm, checked_at);
-      }
-      let Some(permit) = permit else {
-        return cache.last_known_good(key_id, expected_algorithm, checked_at);
-      };
-      (permit, cache.etag.clone(), cache.ttl)
+    // A ready transfer may finish on the deadline. Starting a new one
+    // requires time left in both the resolver and Tokio budgets.
+    let has_time = |now: Instant, downloading: bool| {
+      let waited = now.saturating_duration_since(started_at);
+      let elapsed = deadline.map_or(waited, |_| waited.max(queued_at.elapsed()));
+      let limit = timeout.unwrap_or(PROVIDER_REQUEST_TIMEOUT);
+      elapsed < limit || (elapsed == limit && downloading)
     };
+    let queued = ready.is_none();
+    let (mut pending, mut etag, ttl) =
+      if let Some(ready) = ready.filter(|(permit, _, _)| has_time(clock_now(), permit.is_some())) {
+        ready
+      } else {
+        // A caller whose budget expired in refresh_timeout still needs
+        // to observe any response that completed while it was waiting.
+        let permit = match (queued, deadline) {
+          (false, _) => None,
+          (true, Some(end)) => time::timeout_at(end, queue.lock()).await.ok(),
+          (true, None) => Some(queue.lock().await),
+        };
+        let mut cache = self.cache.lock().await;
+        let checked_at = clock_now();
+        if let Some(result) = cache.fresh_lookup(key_id, expected_algorithm, checked_at) {
+          return result;
+        }
+
+        let permit = permit.filter(|pending| has_time(checked_at, pending.is_some()));
+        if cache.can_share_refresh(generation, checked_at, permit.is_none()) {
+          return cache.result_after_shared_refresh(key_id, expected_algorithm, checked_at);
+        }
+        let Some(permit) = permit else {
+          return cache.last_known_good(key_id, expected_algorithm, checked_at);
+        };
+        (permit, cache.etag.clone(), cache.ttl)
+      };
 
     // Keep an ordinary refresh on the stack. Only a queued caller with a
     // shortened budget may need to pass its download to the next waiter.

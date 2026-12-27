@@ -125,7 +125,7 @@ struct BarrierFetcher {
   release: Notify,
   responses: StdMutex<VecDeque<Result<JwksFetch, JwksFetchError>>>,
   block_on_call: usize,
-  timeout: Option<Duration>,
+  timeout: Box<dyn Fn(usize) -> Option<Duration> + Send + Sync>,
   age: Duration,
 }
 
@@ -137,7 +137,7 @@ impl BarrierFetcher {
       release: Notify::new(),
       responses: StdMutex::new(responses.into()),
       block_on_call,
-      timeout: None,
+      timeout: Box::new(|_| None),
       age: Duration::ZERO,
     }
   }
@@ -150,7 +150,7 @@ impl BarrierFetcher {
 #[async_trait]
 impl JwksFetcher for BarrierFetcher {
   fn refresh_timeout(&self) -> Option<Duration> {
-    self.timeout
+    (self.timeout)(self.call_count())
   }
 
   async fn fetch(&self, _etag: Option<String>) -> Result<JwksFetch, JwksFetchError> {
@@ -1013,20 +1013,81 @@ impl JwksFetcher for SlowFetcher {
 }
 
 #[tokio::test(start_paused = true)]
-async fn zero_budget_cannot_start_even_an_immediate_refresh() {
+async fn an_exhausted_budget_cannot_start_even_an_immediate_refresh() {
+  for (elapsed, limit, expected_error) in [
+    (0, 0, Some(RathError::ProviderUnavailable)),
+    (1, 1, Some(RathError::ProviderUnavailable)),
+    (1, 2, None),
+  ] {
+    let clock = Arc::new(ManualClock::new(Instant::now()));
+    let mut fetcher = BarrierFetcher::new(
+      1,
+      vec![Ok(JwksFetch::Modified {
+        encoded: jwks_bytes(&["k"]),
+        max_age: None,
+        etag: None,
+      })],
+    );
+    let budget_clock = clock.clone();
+    fetcher.timeout = Box::new(move |_| {
+      budget_clock.advance(Duration::from_secs(elapsed));
+      Some(Duration::from_secs(limit))
+    });
+    let resolver = JwksResolver::with_clock(Arc::new(fetcher), clock);
+    assert_eq!(
+      resolver.resolve("k").await.err(),
+      expected_error,
+      "{elapsed}/{limit} s"
+    );
+  }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zero_budget_waiter_observes_a_concurrent_document_rejection() {
   let mut fetcher = BarrierFetcher::new(
     1,
-    vec![Ok(JwksFetch::Modified {
-      encoded: jwks_bytes(&["k"]),
-      max_age: None,
-      etag: None,
-    })],
+    vec![
+      Ok(JwksFetch::Modified {
+        encoded: jwks_bytes(&["k"]),
+        max_age: Some(Duration::ZERO),
+        etag: None,
+      }),
+      Err(JwksFetchError::InvalidResponse),
+    ],
   );
-  fetcher.timeout = Some(Duration::ZERO);
-  let resolver = JwksResolver::new(Arc::new(fetcher));
+  let (resume, paused) = std::sync::mpsc::channel();
+  let paused = StdMutex::new(paused);
+  let checking = Arc::new(Notify::new());
+  let entered = checking.clone();
+  fetcher.timeout = Box::new(move |calls| {
+    if calls < 2 {
+      return Some(Duration::from_secs(10));
+    }
+    entered.notify_one();
+    paused
+      .lock()
+      .expect("resume lock")
+      .recv_timeout(Duration::from_secs(5))
+      .expect("refresh finished");
+    Some(Duration::ZERO)
+  });
+  let fetcher = Arc::new(fetcher);
+  let resolver = Arc::new(JwksResolver::new(fetcher.clone()));
+  resolver.resolve("k").await.expect("initial key");
+  let mut owner = std::pin::pin!(resolver.resolve("k"));
+  poll_pending(owner.as_mut());
+  let other = resolver.clone();
+  let waiter = tokio::spawn(async move { other.resolve("k").await });
+  tokio::time::timeout(Duration::from_secs(5), checking.notified())
+    .await
+    .expect("waiter reached its timeout check");
+
+  fetcher.release.notify_one();
+  assert_eq!(owner.await.err(), Some(RathError::InvalidProviderResponse));
+  resume.send(()).expect("resume waiter");
   assert_eq!(
-    resolver.resolve("k").await.err(),
-    Some(RathError::ProviderUnavailable)
+    waiter.await.expect("waiter").err(),
+    Some(RathError::InvalidProviderResponse)
   );
 }
 
@@ -1034,14 +1095,15 @@ async fn zero_budget_cannot_start_even_an_immediate_refresh() {
 async fn a_new_caller_cannot_resume_a_download_abandoned_by_every_waiter() {
   let resolver = JwksResolver::new(Arc::new(SlowFetcher {
     latency_ms: 700,
-    policy: JwksCachePolicy::NoStore,
+    policy: JwksCachePolicy::NoCache,
   }));
+  resolver.resolve("k").await.expect("warm the idle queue");
   let (first, short) = tokio::join!(biased; resolver.resolve("k"), resolver.resolve("k"));
   first.expect("the first download fits");
   assert_eq!(short.err(), Some(RathError::ProviderUnavailable));
 
-  // The abandoned transfer would finish at 1400 ms. A new caller at
-  // 1000 ms must wait for its own response at 1700 ms.
+  // The abandoned transfer would finish in 400 ms. A new caller must
+  // wait the full 700 ms for its own response.
   let mut next = std::pin::pin!(resolver.resolve("k"));
   poll_pending(next.as_mut());
   tokio::time::advance(Duration::from_millis(500)).await;
@@ -1163,7 +1225,7 @@ async fn a_ready_download_is_accepted_at_its_deadline_but_not_after() {
         etag: None,
       })],
     );
-    fetcher.timeout = Some(Duration::from_secs(1));
+    fetcher.timeout = Box::new(|_| Some(Duration::from_secs(1)));
     let fetcher = Arc::new(fetcher);
     let resolver = JwksResolver::new(fetcher.clone());
     let mut pending = std::pin::pin!(resolver.resolve("k"));
@@ -1413,7 +1475,7 @@ async fn timed_out_waiters_keep_eligible_keys_in_both_cancellation_orders() {
         etag: None,
       })],
     );
-    fetcher.timeout = Some(Duration::from_secs(1));
+    fetcher.timeout = Box::new(|_| Some(Duration::from_secs(1)));
     let resolver = JwksResolver::with_clock(Arc::new(fetcher), clock.clone());
     let key = resolver.resolve("k").await.expect("initial key");
     let mut owner = Box::pin(resolver.resolve("k"));
@@ -1445,7 +1507,7 @@ async fn expired_waiter_observes_an_invalid_document_instead_of_using_a_stale_ke
       Err(JwksFetchError::InvalidResponse),
     ],
   );
-  fetcher.timeout = Some(Duration::from_secs(10));
+  fetcher.timeout = Box::new(|_| Some(Duration::from_secs(10)));
   let fetcher = Arc::new(fetcher);
   let clock = Arc::new(ManualClock::new(Instant::now()));
   let resolver = JwksResolver::with_clock(fetcher.clone(), clock.clone());
