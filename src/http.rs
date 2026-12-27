@@ -525,6 +525,32 @@ pub(crate) fn decode_oauth_200_error(kind: ProviderKind, encoded: &[u8]) -> Opti
   ))
 }
 
+// Ignore separators inside quoted HTTP parameters, including escaped quotes.
+#[cfg(any(feature = "oidc", feature = "github"))]
+pub(crate) fn split_header(field: &str, separator: char) -> impl Iterator<Item = &str> {
+  let mut quoted = false;
+  let mut escaped = false;
+  field.split(move |ch| {
+    match ch {
+      _ if escaped => escaped = false,
+      '\\' if quoted => escaped = true,
+      '"' => quoted = !quoted,
+      ch if ch == separator => return !quoted,
+      _ => {}
+    }
+    false
+  })
+}
+
+#[cfg(any(feature = "oidc", feature = "github"))]
+pub(crate) fn header_value(value: &str) -> &str {
+  let value = value.trim();
+  value
+    .strip_prefix('"')
+    .and_then(|quoted| quoted.strip_suffix('"'))
+    .unwrap_or(value)
+}
+
 pub(crate) fn is_unavailable(status: StatusCode, headers: &HeaderMap) -> bool {
   matches!(
     status,
@@ -684,8 +710,10 @@ pub(crate) async fn user_info_response(
   #[cfg(feature = "github")]
   if kind == ProviderKind::Github
     && status == StatusCode::FORBIDDEN
-    && decode_object::<GithubApiError>(&body)
-      .is_ok_and(|error| error.message.contains("secondary rate limit"))
+    && decode_object::<GithubApiError>(&body).is_ok_and(|error| {
+      error.message.starts_with("API rate limit exceeded")
+        || error.message.contains("secondary rate limit")
+    })
   {
     return Err(RathError::ProviderUnavailable);
   }

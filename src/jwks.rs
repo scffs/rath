@@ -4,7 +4,10 @@
 use std::{
   borrow::Cow,
   collections::{HashMap, VecDeque},
-  sync::Arc,
+  future::poll_fn,
+  pin::{Pin, pin},
+  sync::{Arc, Weak},
+  task::Poll,
   time::{Duration, Instant},
 };
 
@@ -21,7 +24,7 @@ use crate::{
   error::RathError,
   http::{
     JWKS_RESPONSE_MAX_BYTES, PROVIDER_REQUEST_TIMEOUT, ResponseBodyError, decode_object,
-    is_unavailable, read_response_body,
+    header_value, is_unavailable, read_response_body, split_header,
   },
 };
 
@@ -258,9 +261,12 @@ impl JwksFetcher for HttpJwksFetcher {
     etag: Option<String>,
   ) -> Result<(JwksFetch, Duration, Option<JwksCachePolicy>), JwksFetchError> {
     // Limit the whole download even when the shared client has no timeout.
-    tokio::time::timeout(PROVIDER_REQUEST_TIMEOUT, self.fetch_document(etag))
-      .await
-      .unwrap_or(Err(JwksFetchError::Unavailable))
+    finish_before(
+      time::Instant::now() + PROVIDER_REQUEST_TIMEOUT,
+      self.fetch_document(etag),
+    )
+    .await
+    .unwrap_or(Err(JwksFetchError::Unavailable))
   }
 }
 
@@ -273,8 +279,6 @@ pub struct JwksResolver {
   fetcher: Arc<dyn JwksFetcher>,
   clock: Arc<dyn MonotonicClock>,
   cache: Mutex<JwksCache>,
-  // After a queued download times out, skip retries from the older part of the queue.
-  refresh: Mutex<Option<time::Instant>>,
 }
 
 impl JwksResolver {
@@ -291,7 +295,6 @@ impl JwksResolver {
       fetcher,
       clock,
       cache: Mutex::new(JwksCache::default()),
-      refresh: Mutex::new(None),
     }
   }
 
@@ -340,13 +343,13 @@ impl JwksResolver {
       return Err(RathError::InvalidIdentity);
     }
 
-    let (generation, started_at) = {
-      let cache = self.cache.lock().await;
+    let (generation, started_at, queue) = {
+      let mut cache = self.cache.lock().await;
       let now = clock_now();
       if let Some(result) = cache.fresh_lookup(key_id, expected_algorithm, now) {
         return result;
       }
-      (cache.generation, now)
+      (cache.generation, now, cache.join_refresh())
     };
 
     // Only refreshes serialize behind the network call; valid cached keys do
@@ -354,16 +357,10 @@ impl JwksResolver {
     let timeout = self.fetcher.refresh_timeout();
     let queued_at = time::Instant::now();
     let deadline = timeout.and_then(|limit| queued_at.checked_add(limit));
-    let (permit, dequeued_at) = match (self.refresh.try_lock(), deadline) {
-      (Ok(guard), _) => (Some(guard), None),
-      (Err(_), Some(end)) => {
-        let permit = time::timeout_at(end, self.refresh.lock())
-          .await
-          .ok()
-          .filter(|guard| guard.is_none_or(|cutoff| queued_at >= cutoff));
-        (permit, Some(time::Instant::now()))
-      }
-      (Err(_), None) => (Some(self.refresh.lock().await), None),
+    let (permit, queued) = match (queue.try_lock(), deadline) {
+      (Ok(guard), _) => (Some(guard), false),
+      (Err(_), Some(end)) => (time::timeout_at(end, queue.lock()).await.ok(), true),
+      (Err(_), None) => (Some(queue.lock().await), true),
     };
     let mut cache = self.cache.lock().await;
     let checked_at = clock_now();
@@ -372,62 +369,72 @@ impl JwksResolver {
       return result;
     }
 
-    // Waiters may resume after the response or the failure backoff has expired.
-    let can_share = cache.generation != generation
-      && (cache.is_fresh(checked_at) || cache.stale_until.is_some_and(|until| checked_at <= until));
-    if can_share || (cache.refresh_error.is_some() && cache.active_backoff(checked_at).is_some()) {
+    // Tokio may grant the lock and expire the timer in the same poll.
+    let expired = checked_at.saturating_duration_since(started_at)
+      >= timeout.unwrap_or(PROVIDER_REQUEST_TIMEOUT)
+      || deadline.is_some_and(|end| time::Instant::now() >= end);
+    let permit = permit.filter(|_| !expired);
+
+    if cache.can_share_refresh(generation, checked_at, permit.is_none()) {
       return cache.result_after_shared_refresh(key_id, expected_algorithm, checked_at);
     }
-
-    // A completed refresh, including a rejected document, takes precedence over a local timeout.
-    let Some(mut retry_cutoff) = permit else {
+    let Some(mut pending) = permit else {
       return cache
         .last_known_good(key_id, expected_algorithm, checked_at)
         .ok_or(RathError::ProviderUnavailable);
     };
 
-    // Revalidation-only responses can otherwise queue one full request per waiter.
-    if checked_at.saturating_duration_since(started_at)
-      >= timeout.unwrap_or(PROVIDER_REQUEST_TIMEOUT)
-    {
-      return Err(RathError::ProviderUnavailable);
-    }
-
-    let etag = cache.etag.clone();
-    let ttl = cache.ttl;
-    drop(cache);
-
-    let refresh = self.refresh_document(etag, ttl);
-    let fetch = match deadline {
-      Some(end) => match time::timeout_at(end, refresh).await {
-        Ok(response) => response,
-        Err(_) if dequeued_at.is_some() => {
-          // Repeating nearly expired requests can starve the whole queue. Let
-          // arrivals during this download try again without provider backoff.
-          *retry_cutoff = dequeued_at;
+    // Keep an ordinary refresh on the stack. Only a queued caller with a
+    // shortened budget may need to pass its download to the next waiter.
+    let queued_download = pending.take().or_else(|| {
+      let limit = timeout.filter(|_| queued)?;
+      Some(Download {
+        deadline: time::Instant::now().checked_add(limit)?,
+        request: Box::pin(Self::refresh_document(
+          self.fetcher.clone(),
+          cache.etag.clone(),
+          cache.ttl,
+        )),
+      })
+    });
+    let fetch = if let Some(mut download) = queued_download {
+      drop(cache);
+      let until = deadline.map_or(download.deadline, |own| own.min(download.deadline));
+      match finish_before(until, &mut download.request).await {
+        Some(response) => response,
+        None if until < download.deadline => {
+          *pending = Some(download);
           let cache = self.cache.lock().await;
           return cache
             .last_known_good(key_id, expected_algorithm, clock_now())
             .ok_or(RathError::ProviderUnavailable);
         }
-        Err(_) => Err(JwksFetchError::Unavailable),
-      },
-      None => refresh.await,
+        None => Err(JwksFetchError::Unavailable),
+      }
+    } else {
+      let refresh = Self::refresh_document(self.fetcher.clone(), cache.etag.clone(), cache.ttl);
+      drop(cache);
+      match deadline {
+        Some(end) => finish_before(end, refresh)
+          .await
+          .unwrap_or(Err(JwksFetchError::Unavailable)),
+        None => refresh.await,
+      }
     };
     let mut cache = self.cache.lock().await;
     cache.apply_fetch(key_id, expected_algorithm, fetch, clock_now())
   }
 
   async fn refresh_document(
-    &self,
+    fetcher: Arc<dyn JwksFetcher>,
     etag: Option<String>,
     previous_ttl: Duration,
   ) -> Result<Refresh, JwksFetchError> {
-    let mut response = self.fetcher.fetch_with_policy(etag.clone()).await?;
+    let mut response = fetcher.fetch_with_policy(etag.clone()).await?;
     if let JwksFetch::NotModified { etag: returned, .. } = &response.0 {
       let sent = etag.ok_or(JwksFetchError::InvalidResponse)?;
       if returned.as_ref().is_some_and(|tag| tag != &sent) {
-        response = self.fetcher.fetch_with_policy(None).await?;
+        response = fetcher.fetch_with_policy(None).await?;
         if matches!(response.0, JwksFetch::NotModified { .. }) {
           return Err(JwksFetchError::InvalidResponse);
         }
@@ -462,6 +469,25 @@ impl JwksResolver {
   }
 }
 
+struct Download {
+  deadline: time::Instant,
+  request: Pin<Box<dyn Future<Output = Result<Refresh, JwksFetchError>> + Send>>,
+}
+
+// A task may resume with both the response and timer ready. Poll the timer
+// first so a delayed caller cannot accept a response past the deadline.
+async fn finish_before<T>(deadline: time::Instant, request: impl Future<Output = T>) -> Option<T> {
+  let mut timer = pin!(time::sleep_until(deadline));
+  let mut request = pin!(request);
+  poll_fn(|cx| {
+    if timer.as_mut().poll(cx).is_ready() {
+      return Poll::Ready(None);
+    }
+    request.as_mut().poll(cx).map(Some)
+  })
+  .await
+}
+
 struct Refresh {
   replacement: Option<(ParsedJwks, Option<String>)>,
   ttl: Duration,
@@ -477,6 +503,8 @@ struct CachedKey {
 
 #[derive(Default)]
 struct JwksCache {
+  // The last caller leaving the queue drops any unfinished network request.
+  refresh: Weak<Mutex<Option<Download>>>,
   keys: HashMap<String, CachedKey>,
   rejected_keys: HashMap<String, RathError>,
   etag: Option<String>,
@@ -491,6 +519,14 @@ struct JwksCache {
 }
 
 impl JwksCache {
+  fn join_refresh(&mut self) -> Arc<Mutex<Option<Download>>> {
+    self.refresh.upgrade().unwrap_or_else(|| {
+      let queue = Arc::new(Mutex::new(None));
+      self.refresh = Arc::downgrade(&queue);
+      queue
+    })
+  }
+
   fn is_fresh(&self, now: Instant) -> bool {
     self.fresh_until.is_some_and(|until| now < until)
   }
@@ -566,6 +602,17 @@ impl JwksCache {
       .flatten()
   }
 
+  fn can_share_refresh(&self, generation: u64, now: Instant, timed_out: bool) -> bool {
+    let updated = self.generation != generation;
+    let backoff = self.active_backoff(now).is_some();
+    // An expired waiter must still respect a completed rejection of a
+    // replacement document. Otherwise it can retry once the backoff ends.
+    if self.refresh_error.is_some() {
+      return backoff || (updated && timed_out);
+    }
+    updated && backoff && (self.is_fresh(now) || self.stale_until.is_some_and(|until| now <= until))
+  }
+
   fn result_after_shared_refresh(
     &mut self,
     key_id: &str,
@@ -628,6 +675,7 @@ impl JwksCache {
     if self.policy == JwksCachePolicy::NoStore {
       let found = self.lookup_key(key_id, expected_algorithm);
       *self = Self {
+        refresh: std::mem::take(&mut self.refresh),
         generation: self.generation,
         ..Self::default()
       };
@@ -651,20 +699,12 @@ impl JwksCache {
   }
 }
 
-// Commas inside quoted extension values do not separate directives.
-fn cache_directives(field: &str) -> impl Iterator<Item = &str> {
-  let mut quoted = false;
-  let mut escaped = false;
-  field.split(move |ch| {
-    match ch {
-      _ if escaped => escaped = false,
-      '\\' if quoted => escaped = true,
-      '"' => quoted = !quoted,
-      ',' => return !quoted,
-      _ => {}
-    }
-    false
-  })
+fn max_age_seconds(value: &str) -> Option<u64> {
+  let digits = header_value(value);
+  if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+    return None;
+  }
+  digits.parse().ok()
 }
 
 fn cache_control(headers: &header::HeaderMap) -> (Option<Duration>, Option<JwksCachePolicy>) {
@@ -674,11 +714,11 @@ fn cache_control(headers: &header::HeaderMap) -> (Option<Duration>, Option<JwksC
     let Ok(value) = field.to_str() else {
       return (None, Some(JwksCachePolicy::NoStore));
     };
-    for directive in cache_directives(value) {
+    for directive in split_header(value, ',') {
       let (name, value) = directive.split_once('=').unwrap_or((directive, ""));
       let name = name.trim();
       if name.eq_ignore_ascii_case("max-age") {
-        let Ok(seconds) = value.trim().trim_matches('"').parse::<u64>() else {
+        let Some(seconds) = max_age_seconds(value) else {
           return (None, Some(JwksCachePolicy::NoStore));
         };
         max_age = Some(seconds.min(max_age.unwrap_or(u64::MAX)));

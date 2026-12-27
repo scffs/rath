@@ -1100,8 +1100,9 @@ mod vkid_contracts {
 
   use rath::{
     AuthorizationRequest, AuthorizationStart, CallbackCode, ConfigError, CsrfState,
-    ExchangeRequest, OAuthErrorCode, PkcePair, ProviderKind, Rath, RathError, RefreshTokenRequest,
-    RevokeTokenRequest, VkIdConfig, VkIdPrompt, VkIdScheme, VkIdService,
+    ExchangeRequest, OAuthErrorCode, PkcePair, PkceVerifier, ProviderKind, Rath, RathError,
+    RefreshTokenRequest, RevokeTokenRequest, TokenSet, VkIdConfig, VkIdPrompt, VkIdScheme,
+    VkIdService,
   };
   use secrecy::{ExposeSecret, SecretString};
   use serde_json::json;
@@ -1395,6 +1396,25 @@ mod vkid_contracts {
     );
   }
 
+  fn assert_vkid_tokens(tokens: &TokenSet, refresh: &str, id: &str) {
+    assert_eq!(
+      tokens
+        .refresh_token
+        .as_ref()
+        .map(ExposeSecret::expose_secret),
+      Some(refresh)
+    );
+    assert_eq!(
+      tokens.refresh_token_expires_in,
+      Some(Duration::from_hours(180 * 24))
+    );
+    assert_eq!(
+      tokens.id_token.as_ref().map(ExposeSecret::expose_secret),
+      Some(id)
+    );
+    assert_eq!(tokens.token_type, "Bearer");
+  }
+
   #[tokio::test]
   async fn vkid_exchange_sends_all_params_in_post_form_body_and_extracts_profile() {
     let state = valid_vkid_state();
@@ -1478,23 +1498,7 @@ mod vkid_contracts {
     assert_eq!(result.identity.phone.as_deref(), Some("+79991112233"));
     assert_eq!(result.identity.verified, Some(true));
     assert_eq!(result.tokens.access_token.expose_secret(), "vk-access-1");
-    assert_eq!(
-      result
-        .tokens
-        .refresh_token
-        .as_ref()
-        .map(ExposeSecret::expose_secret),
-      Some("vk-refresh-1")
-    );
-    assert_eq!(
-      result
-        .tokens
-        .id_token
-        .as_ref()
-        .map(ExposeSecret::expose_secret),
-      Some("vk-id-jwt-1")
-    );
-    assert_eq!(result.tokens.token_type, "Bearer");
+    assert_vkid_tokens(&result.tokens, "vk-refresh-1", "vk-id-jwt-1");
     assert_eq!(result.tokens.expires_in, Some(Duration::from_hours(1)));
     assert_eq!(
       result.tokens.scopes,
@@ -1664,6 +1668,8 @@ mod vkid_contracts {
       device_id: Some("d".into()),
     };
 
+    let dotted = PkceVerifier::new(format!("{}.", "a".repeat(42))).expect("RFC 7636");
+    let tilde = PkceVerifier::new(format!("{}~", "a".repeat(42))).expect("RFC 7636");
     for req in [
       ExchangeRequest::new(
         &missing_dev,
@@ -1687,6 +1693,10 @@ mod vkid_contracts {
         .with_client_ip("   "),
       ExchangeRequest::new(&valid_cb, "https://app.example/cb", &state, pkce.verifier())
         .with_client_ip("203.0.113.1, 198.51.100.2"),
+      ExchangeRequest::new(&valid_cb, "https://app.example/cb", &state, &dotted),
+      ExchangeRequest::new(&valid_cb, "https://app.example/cb", &state, &tilde),
+      ExchangeRequest::new(&valid_cb, "https://app.example/cb", &state, pkce.verifier())
+        .with_client_ip("203.0.113.55"),
     ] {
       assert_eq!(auth.exchange(req).await.err(), Some(RathError::InvalidFlow));
     }
@@ -1817,6 +1827,9 @@ mod vkid_contracts {
       RefreshTokenRequest::new(ProviderKind::VkId, &ref_tok)
         .with_device_id("dev-1")
         .with_state(&short_state),
+      RefreshTokenRequest::new(ProviderKind::VkId, &ref_tok)
+        .with_device_id("dev-1")
+        .with_client_ip("2001:db8::1"),
     ] {
       assert_eq!(
         auth.refresh_token(bad_req).await.err(),
@@ -1872,6 +1885,13 @@ mod vkid_contracts {
       .expect("VK ID builds");
 
     let ref_tok = SecretString::from("vk-old-refresh".to_owned());
+    let malformed_ip = RefreshTokenRequest::new(ProviderKind::VkId, &ref_tok)
+      .with_device_id("dev-9")
+      .with_client_ip("203.0.113.1, 198.51.100.2");
+    assert_eq!(
+      auth.refresh_token(malformed_ip).await.err(),
+      Some(RathError::InvalidFlow)
+    );
     let refreshed = auth
       .refresh_token(
         RefreshTokenRequest::new(ProviderKind::VkId, &ref_tok)
@@ -1883,18 +1903,7 @@ mod vkid_contracts {
       .await
       .expect("VK ID refresh succeeds");
     assert_eq!(refreshed.access_token.expose_secret(), "vk-new-access");
-    assert_eq!(
-      refreshed
-        .refresh_token
-        .as_ref()
-        .map(ExposeSecret::expose_secret),
-      Some("vk-new-refresh")
-    );
-    assert_eq!(
-      refreshed.id_token.as_ref().map(ExposeSecret::expose_secret),
-      Some("vk-new-id")
-    );
-    assert_eq!(refreshed.token_type, "Bearer");
+    assert_vkid_tokens(&refreshed, "vk-new-refresh", "vk-new-id");
     assert_eq!(refreshed.expires_in, Some(Duration::from_mins(30)));
     assert_eq!(refreshed.scopes, vec!["email", "phone"]);
 
@@ -1922,6 +1931,7 @@ mod vkid_contracts {
       .await
       .expect("empty refresh token is absent");
     assert!(without_refresh.refresh_token.is_none());
+    assert!(without_refresh.refresh_token_expires_in.is_none());
     server.await.expect("server completes");
 
     let reqs = captured.lock().expect("captured lock");
@@ -1976,6 +1986,7 @@ mod vkid_contracts {
     let refresh = || RefreshTokenRequest::new(ProviderKind::VkId, &token).with_device_id("dev");
     let tokens = auth.refresh_token(refresh()).await.expect("matching echo");
     assert_eq!(tokens.access_token.expose_secret(), "ok");
+    assert!(tokens.refresh_token_expires_in.is_none());
     for _ in 0..2 {
       assert_eq!(
         auth.refresh_token(refresh()).await.err(),
