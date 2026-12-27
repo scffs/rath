@@ -22,19 +22,12 @@ use url::Url;
   feature = "vkid",
   feature = "github"
 ))]
-use crate::types::ProviderKind;
-#[cfg(any(
-  feature = "telegram",
-  feature = "yandex",
-  feature = "vkid",
-  feature = "github"
-))]
 use crate::{config::ProviderConfig, http::build_http_client};
 use crate::{
   error::RathError,
   types::{
-    AuthorizationRequest, ExchangeRequest, ExchangeResult, RefreshTokenRequest, RevokeTokenRequest,
-    TokenSet,
+    AuthorizationRequest, ExchangeRequest, ExchangeResult, ProviderKind, RefreshTokenRequest,
+    RevokeTokenRequest, TokenSet,
   },
 };
 #[cfg(feature = "telegram")]
@@ -44,11 +37,11 @@ pub(crate) enum Provider {
   #[cfg(feature = "telegram")]
   Telegram(Box<telegram::TelegramProvider>),
   #[cfg(feature = "yandex")]
-  Yandex(yandex::YandexProvider),
+  Yandex(Box<yandex::YandexProvider>),
   #[cfg(feature = "vkid")]
-  VkId(vkid::VkIdProvider),
+  VkId(Box<vkid::VkIdProvider>),
   #[cfg(feature = "github")]
-  Github(github::GithubProvider),
+  Github(Box<github::GithubProvider>),
 }
 
 impl Provider {
@@ -74,29 +67,27 @@ impl Provider {
       #[cfg(feature = "yandex")]
       ProviderConfig::Yandex(cfg) => {
         let client = resolve_client(cfg.proxy_url.as_ref(), direct_client)?;
-        Ok(Self::Yandex(yandex::YandexProvider::new(client, cfg)?))
+        Ok(Self::Yandex(Box::new(yandex::YandexProvider::new(
+          client, cfg,
+        )?)))
       }
 
       #[cfg(feature = "vkid")]
       ProviderConfig::VkId(cfg) => {
         let client = resolve_client(cfg.proxy_url.as_ref(), direct_client)?;
-        Ok(Self::VkId(vkid::VkIdProvider::new(client, cfg)?))
+        Ok(Self::VkId(Box::new(vkid::VkIdProvider::new(client, cfg)?)))
       }
 
       #[cfg(feature = "github")]
       ProviderConfig::Github(cfg) => {
         let client = resolve_client(cfg.proxy_url.as_ref(), direct_client)?;
-        Ok(Self::Github(github::GithubProvider::new(client, cfg)?))
+        Ok(Self::Github(Box::new(github::GithubProvider::new(
+          client, cfg,
+        )?)))
       }
     }
   }
 
-  #[cfg(any(
-    feature = "telegram",
-    feature = "yandex",
-    feature = "vkid",
-    feature = "github"
-  ))]
   pub(crate) const fn kind(&self) -> ProviderKind {
     match *self {
       #[cfg(feature = "telegram")]

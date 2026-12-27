@@ -488,6 +488,52 @@ mod telegram_contracts {
     );
   }
 
+  #[test]
+  fn provider_selection_and_canonical_order_are_independent_of_registration_order() {
+    let routes = [
+      (
+        rath::ProviderConfig::from(TelegramConfig::new("tg-id", "secret")),
+        AuthorizationStart::telegram(),
+        "tg-id",
+      ),
+      #[cfg(feature = "yandex")]
+      (
+        rath::YandexConfig::new("ya-id", "secret").into(),
+        AuthorizationStart::yandex(),
+        "ya-id",
+      ),
+      #[cfg(feature = "vkid")]
+      (
+        rath::VkIdConfig::new("vk-id").into(),
+        AuthorizationStart::vkid(rath::VkIdService::VkId),
+        "vk-id",
+      ),
+      #[cfg(feature = "github")]
+      (
+        rath::GithubConfig::new("gh-id", "secret").into(),
+        AuthorizationStart::github(),
+        "gh-id",
+      ),
+    ];
+    let client = Rath::from_configs(routes.iter().rev().map(|(config, ..)| config.clone()))
+      .expect("register providers in reverse order");
+    assert_eq!(
+      client.enabled_providers(),
+      routes.each_ref().map(|(_, start, _)| start.kind())
+    );
+    for (_, start, client_id) in routes {
+      let flow = client
+        .start_authorization(&start, "https://app.example/callback")
+        .expect("registered provider starts its own flow");
+      assert!(
+        flow
+          .url
+          .query_pairs()
+          .any(|(key, value)| key == "client_id" && value == client_id)
+      );
+    }
+  }
+
   #[tokio::test]
   async fn telegram_exchange_verifies_wire_contract_claims_and_token_set() {
     let now = now_unix();
