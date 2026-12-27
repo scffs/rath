@@ -87,7 +87,7 @@ pub use crate::{
 /// Construct with [`Rath::builder`] or [`Rath::from_configs`]. Each provider's credentials,
 /// endpoint URLs, headers, and optional proxy are validated once at build time.
 pub struct Rath {
-  providers: Vec<(ProviderKind, Provider)>,
+  providers: Box<[Provider]>,
 }
 
 impl fmt::Debug for Rath {
@@ -197,18 +197,20 @@ impl RathBuilder {
       }
 
       let mut direct_client = self.http_client;
-      let mut providers = Vec::with_capacity(self.configs.len());
+      let mut providers: Vec<Provider> = Vec::with_capacity(self.configs.len());
       for config in &self.configs {
         let provider = Provider::from_config(config, &mut direct_client)?;
         let kind = provider.kind();
 
-        if providers.iter().any(|(existing, _)| *existing == kind) {
+        if providers.iter().any(|existing| existing.kind() == kind) {
           return Err(RathError::InvalidConfig(ConfigError::DuplicateProvider));
         }
-        providers.push((kind, provider));
+        providers.push(provider);
       }
 
-      Ok(Rath { providers })
+      Ok(Rath {
+        providers: providers.into_boxed_slice(),
+      })
     }
   }
 }
@@ -262,10 +264,7 @@ impl Rath {
   /// Reports whether `kind` is configured on this client.
   #[must_use]
   pub fn is_enabled(&self, kind: ProviderKind) -> bool {
-    self
-      .providers
-      .iter()
-      .any(|(configured, _)| *configured == kind)
+    self.provider(kind).is_ok()
   }
 
   /// Generates fresh protocol tokens (`state`, `pkce_verifier`, and OIDC `nonce` for Telegram)
@@ -410,7 +409,7 @@ impl Rath {
     self
       .providers
       .iter()
-      .find_map(|(configured, provider)| (*configured == kind).then_some(provider))
+      .find(|provider| provider.kind() == kind)
       .ok_or(RathError::ProviderNotFound)
   }
 }
@@ -433,6 +432,12 @@ mod tests {
       .expect("client builds with injected reqwest client");
     assert!(rath.is_enabled(ProviderKind::Github));
     assert!(!rath.is_enabled(ProviderKind::Telegram));
+    assert_eq!(
+      rath
+        .start_authorization(&AuthorizationStart::telegram(), "https://app.example/cb")
+        .err(),
+      Some(RathError::ProviderNotFound)
+    );
     assert_eq!(rath.enabled_providers(), vec![ProviderKind::Github]);
     assert!(format!("{rath:?}").contains("Github"));
 
@@ -446,6 +451,8 @@ mod tests {
       Rath::from_configs_with_client(
         [
           GithubConfig::new("gh-1", "sec-1").into(),
+          #[cfg(feature = "telegram")]
+          crate::TelegramConfig::new("tg-id", "tg-secret").into(),
           GithubConfig::new("gh-2", "sec-2").into(),
         ],
         custom_client,

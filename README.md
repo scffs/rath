@@ -24,7 +24,7 @@ The quick start uses the default features, which enable all four providers and `
 
 ```toml
 [dependencies]
-rath = { git = "https://github.com/scffs/rath", tag = "v0.1.2", default-features = false, features = ["github", "reqwest-rustls"] }
+rath = { git = "https://github.com/scffs/rath", tag = "v0.1.3", default-features = false, features = ["github", "reqwest-rustls"] }
 ```
 
 | Feature | Enables |
@@ -126,7 +126,7 @@ Only `email_verified == Some(true)` indicates explicit verification. Yandex ID r
 
 ### 3. Refresh tokens and end sessions
 
-- **VK ID** requires the callback `device_id` for exchange and refresh. Save it alongside the refresh token. Rath sends the configured `service_token` on both requests. For refresh, Rath generates a fresh `state` unless you provide one and checks the returned value. Both `revoke_token` and `logout_vkid` require `{"response":1}`. VK ID account restrictions (`access_denied`) return `ProviderRejected`.
+- **VK ID** requires the callback `device_id` for exchange and refresh. Save it with the latest refresh token. VK ID [rotates refresh tokens and sets their lifetime to 180 days](https://id.vk.ru/about/business/go/docs/ru/vkid/latest/vk-id/connection/tokens/refresh-token). Pass `client_ip` only with a configured `service_token`. For a custom PKCE verifier use letters, digits, `-` and `_`. Rath rejects other VK ID verifier characters and IP binding without a service token before sending the request. For refresh, Rath generates a fresh `state` unless you supply one and checks the returned value. Both `revoke_token` and `logout_vkid` require `{"response":1}`. VK ID account restrictions (`access_denied`) return `ProviderRejected`.
 - **Yandex ID** reports the same lifetime for both tokens when it issues a refresh token. Required scopes take precedence over configured optional scopes. Revocation needs a confidential client and a token issued for a `device_id`.
 - **GitHub** rotates refresh tokens. Store the new token and omit `RefreshTokenRequest::with_scopes`. Requesting a scope change returns `UnsupportedOperation` before the token is sent.
 
@@ -136,7 +136,7 @@ Reuse the same `Rath` client across logins. Its resolver accounts for `Age` and 
 
 A missing `kid` triggers a refresh. While the document stays fresh, the resolver remembers up to 16 missing IDs of at most 256 bytes each for five seconds. A key published under a recently missing ID may take that long to appear. A new ID can trigger an immediate lookup.
 
-The HTTP resolver allows 14 seconds for waiting on another refresh, downloading the document and retrying an inconsistent `ETag`. Custom `JwksFetcher` implementations can opt into this shared deadline with `refresh_timeout` or manage timeouts themselves.
+The HTTP resolver allows 14 seconds for waiting on another refresh, downloading the document and retrying an inconsistent `ETag`. When a queued caller times out, another waiting caller can finish the same download within its original deadline. A `no-store` response serves only one caller. Cancelling the last waiter drops the unfinished request. Custom `JwksFetcher` implementations can opt into this shared deadline with `refresh_timeout` or manage timeouts themselves.
 
 ## Security & performance highlights
 

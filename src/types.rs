@@ -694,7 +694,7 @@ impl<'a> ExchangeRequest<'a> {
     self
   }
 
-  /// Attaches the end-user IP address (forwarded on confidential VK ID exchanges).
+  /// Attaches the end-user IP address. VK ID requires a service token to bind an IP address.
   #[must_use]
   pub const fn with_client_ip(mut self, client_ip: &'a str) -> Self {
     self.client_ip = Some(client_ip);
@@ -716,7 +716,7 @@ pub struct TokenSet {
   pub expires_in: Option<Duration>,
   /// Refresh token if issued by the provider.
   pub refresh_token: Option<SecretString>,
-  /// Refresh token lifetime, if known. Yandex uses the access token lifetime.
+  /// Refresh token lifetime, if known. VK ID uses 180 days and Yandex uses the access token lifetime.
   pub refresh_token_expires_in: Option<Duration>,
   /// Raw OIDC ID token if issued by the provider (for example Telegram or VK ID).
   pub id_token: Option<SecretString>,
@@ -820,7 +820,7 @@ impl<'a> RefreshTokenRequest<'a> {
     self
   }
 
-  /// Attaches the end-user IP address for confidential VK ID refresh requests.
+  /// Attaches the end-user IP address. VK ID requires a service token to bind an IP address.
   #[must_use]
   pub const fn with_client_ip(mut self, client_ip: &'a str) -> Self {
     self.client_ip = Some(client_ip);

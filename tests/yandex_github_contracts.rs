@@ -1690,47 +1690,66 @@ mod github_contracts {
 
   #[tokio::test]
   async fn github_looks_for_a_verified_primary_email_on_subsequent_pages() {
-    let server = MockServer::spawn(vec![
-      MockResponse::json(GITHUB_FULL_TOKEN_JSON),
-      MockResponse::json(GITHUB_33_FIELD_USER_JSON),
-      MockResponse::json(format!(r#"[{{"email":"secondary@example.com","verified":true}}{}]"#, " ".repeat(4096)))
-        .with_header("Link", r#"<https://other.invalid/private?page=2>; rel="next", <https://other.invalid/private?page=3>; rel="last""#),
-      MockResponse::json(r#"[{"email":"primary@example.com","primary":true,"verified":true}]"#)
-        .with_header("Link", r#"<https://other.invalid/private?page=3>; rel="next""#),
-    ]).await;
-    let auth = Rath::builder()
-      .github(
-        GithubConfig::new("id", "secret")
-          .with_fetch_primary_email(true)
-          .with_scopes(["user:email"])
-          .with_enterprise_base_url(&server.base_url),
-      )
-      .build()
-      .expect("build");
-    let callback = CallbackCode::Github { code: "c".into() };
-    let result = auth
-      .exchange(ExchangeRequest::new(
-        &callback,
-        REDIRECT_URI,
-        &CsrfState::generate(),
-        PkcePair::generate().verifier(),
-      ))
-      .await
-      .expect("second page");
-    assert_eq!(
-      result.identity.email.as_deref(),
-      Some("primary@example.com")
-    );
-    assert_eq!(result.identity.email_verified, Some(true));
-    let requests = server.finish().await;
-    assert_eq!(
-      requests[3].target,
-      "/api/v3/user/emails?per_page=100&page=2"
-    );
-    assert_eq!(
-      requests[3].header("authorization"),
-      Some("Bearer ghu_access123")
-    );
+    for link in [
+      r#"<https://other.invalid/private?page=2>; rel="next", <https://other.invalid/private?page=3>; rel="last""#,
+      "<https://other.invalid/private?page=2>; rel=next",
+      r#"<a>; rel="prev", <b,c>; title="more, pages"; REL = "last Next""#,
+    ] {
+      let server = MockServer::spawn(vec![
+        MockResponse::json(GITHUB_FULL_TOKEN_JSON),
+        MockResponse::json(GITHUB_33_FIELD_USER_JSON),
+        MockResponse::json(format!(
+          r#"[{{"email":"secondary@example.com","verified":true}}{}]"#,
+          " ".repeat(4096)
+        ))
+        .with_header("Link", link),
+        MockResponse::json(r#"[{"email":"primary@example.com","primary":true,"verified":true}]"#)
+          .with_header("Link", NEXT_PAGE),
+      ])
+      .await;
+      let config = GithubConfig::new("id", "secret").with_scopes(["user:email"]);
+      let result = exchange_for_email(&server.base_url, config)
+        .await
+        .expect("second page");
+      assert_eq!(
+        result.identity.email.as_deref(),
+        Some("primary@example.com"),
+        "{link}"
+      );
+      assert_eq!(result.identity.email_verified, Some(true));
+      let requests = server.finish().await;
+      assert_eq!(
+        requests[3].target,
+        "/api/v3/user/emails?per_page=100&page=2"
+      );
+      assert_eq!(
+        requests[3].header("authorization"),
+        Some("Bearer ghu_access123")
+      );
+    }
+  }
+
+  #[tokio::test]
+  async fn github_does_not_follow_next_outside_a_link_relation() {
+    for link in [
+      r#"<a>; other-rel="next"; rel="last""#,
+      r#"<a>; title="more, pages; rel=next"; rel=prev"#,
+      "<a>; rel=last; rel=next",
+      "<https://other.invalid/path;rel=next;more>; rel=last",
+    ] {
+      let server = MockServer::spawn(vec![
+        MockResponse::json(GITHUB_FULL_TOKEN_JSON),
+        MockResponse::json(GITHUB_33_FIELD_USER_JSON),
+        MockResponse::json("[]").with_header("Link", link),
+      ])
+      .await;
+      let config = GithubConfig::new("id", "secret").with_scopes(["user:email"]);
+      let result = exchange_for_email(&server.base_url, config)
+        .await
+        .expect("last page");
+      assert_eq!(result.identity.email, None);
+      assert_eq!(server.finish().await.len(), 3);
+    }
   }
 
   async fn exchange_for_email(
@@ -1824,6 +1843,26 @@ mod github_contracts {
         None,
         denied.clone(),
         plain_denial,
+      ),
+      (
+        "offline_access",
+        "",
+        None,
+        MockResponse::status_json(
+          "403 Forbidden",
+          r#"{"message":"API rate limit exceeded for user ID 42."}"#,
+        ),
+        Some(RathError::AuthorizationRestartRequired),
+      ),
+      (
+        "offline_access",
+        "",
+        None,
+        MockResponse::status_json(
+          "403 Forbidden",
+          r#"{"message":"You have exceeded a secondary rate limit."}"#,
+        ),
+        Some(RathError::AuthorizationRestartRequired),
       ),
       (
         "offline_access",

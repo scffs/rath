@@ -29,6 +29,8 @@ const USER_INFO_URL: &str = "https://id.vk.ru/oauth2/user_info";
 const REVOKE_URL: &str = "https://id.vk.ru/oauth2/revoke";
 const LOGOUT_URL: &str = "https://id.vk.ru/oauth2/logout";
 const VKID_MIN_STATE_LEN: usize = 32;
+// https://id.vk.ru/about/business/go/docs/ru/vkid/latest/vk-id/connection/tokens/refresh-token
+const REFRESH_TOKEN_LIFETIME: Duration = Duration::from_hours(180 * 24);
 
 pub(crate) struct VkIdProvider {
   client: Client,
@@ -133,11 +135,14 @@ impl VkIdProvider {
     let CallbackCode::VkId { code, device_id } = request.callback else {
       return Err(RathError::InvalidFlow);
     };
-    if code.trim().is_empty() || !is_valid_vkid_state(request.state.as_str()) {
+    if code.trim().is_empty()
+      || !is_valid_vkid_state(request.state.as_str())
+      || !uses_vkid_alphabet(request.pkce_verifier.as_str())
+    {
       return Err(RathError::InvalidFlow);
     }
     let device_id = validate_vkid_device_id(device_id.as_deref())?;
-    let client_ip = validate_client_ip(request.client_ip)?;
+    let client_ip = self.validate_client_ip(request.client_ip)?;
 
     let state = request.state.as_str();
     let form = [
@@ -205,11 +210,24 @@ impl VkIdProvider {
         "service_token",
         self.service_token.as_ref().map(ExposeSecret::expose_secret),
       ),
-      ("ip", validate_client_ip(request.client_ip)?),
+      ("ip", self.validate_client_ip(request.client_ip)?),
       ("scope", scope.as_deref().filter(|s| !s.is_empty())),
     ];
     let (tokens, _) = self.request_tokens(&form, state).await?;
     Ok(tokens)
+  }
+
+  fn validate_client_ip<'a>(
+    &self,
+    client_ip: Option<&'a str>,
+  ) -> Result<Option<&'a str>, RathError> {
+    let Some(ip) = client_ip.map(str::trim) else {
+      return Ok(None);
+    };
+    if self.service_token.is_none() || ip.parse::<IpAddr>().is_err() {
+      return Err(RathError::InvalidFlow);
+    }
+    Ok(Some(ip))
   }
 
   async fn request_tokens(
@@ -234,8 +252,8 @@ impl VkIdProvider {
         .token_type
         .map_or_else(|| "Bearer".to_owned(), Cow::into_owned),
       expires_in: token.expires_in.map(Duration::from_secs),
+      refresh_token_expires_in: token.refresh_token.as_ref().map(|_| REFRESH_TOKEN_LIFETIME),
       refresh_token: token.refresh_token.map(cow_to_secret),
-      refresh_token_expires_in: None,
       id_token: token.id_token.map(cow_to_secret),
       scopes: split_scopes(token.scope.as_deref()),
     };
@@ -277,22 +295,13 @@ impl VkIdProvider {
 }
 
 fn is_valid_vkid_state(state: &str) -> bool {
-  state.len() >= VKID_MIN_STATE_LEN
-    && state
-      .bytes()
-      .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+  state.len() >= VKID_MIN_STATE_LEN && uses_vkid_alphabet(state)
 }
 
-fn validate_client_ip(client_ip: Option<&str>) -> Result<Option<&str>, RathError> {
-  client_ip
-    .map(|raw| {
-      let trimmed = raw.trim();
-      if trimmed.parse::<IpAddr>().is_err() {
-        return Err(RathError::InvalidFlow);
-      }
-      Ok(trimmed)
-    })
-    .transpose()
+fn uses_vkid_alphabet(value: &str) -> bool {
+  value
+    .bytes()
+    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
 fn join_scopes<'a>(scopes: impl IntoIterator<Item = &'a str>) -> String {

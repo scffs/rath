@@ -15,9 +15,10 @@ use crate::{
   error::RathError,
   http::{
     AuthUrlParams, PROVIDER_REQUEST_TIMEOUT, USER_INFO_RESPONSE_MAX_BYTES, build_authorization_url,
-    decode_oauth_200_error, decode_object, exchange_token, fetch_user_info, is_valid_access_token,
-    parse_endpoint, profile_avatar, scope_names, split_scopes, trim_non_empty, user_info_response,
-    validate_client_id, validate_refresh_token, validate_secret, validate_user_agent,
+    decode_oauth_200_error, decode_object, exchange_token, fetch_user_info, header_value,
+    is_valid_access_token, parse_endpoint, profile_avatar, scope_names, split_header, split_scopes,
+    trim_non_empty, user_info_response, validate_client_id, validate_refresh_token,
+    validate_secret, validate_user_agent,
   },
   types::{
     AuthorizationRequest, AuthorizationStart, CallbackCode, ExchangeRequest, ExchangeResult,
@@ -248,7 +249,7 @@ impl GithubProvider {
         .get_all(LINK)
         .iter()
         .filter_map(|header| header.to_str().ok())
-        .any(|value| value.contains(r#"rel="next""#));
+        .any(has_next_page);
       let email = parse_primary_verified_email(&body)?;
       if email.is_some() || !next {
         return Ok(email);
@@ -416,6 +417,31 @@ fn parse_profile(encoded: &[u8]) -> Result<VerifiedIdentity, RathError> {
 
 fn has_email_scope(scope: &str) -> bool {
   scope_names(scope).any(|name| matches!(name, "user:email" | "user"))
+}
+
+// Look only at the relation. The configured API endpoint owns the bearer token.
+fn has_next_page(mut links: &str) -> bool {
+  while let Some((_, tail)) = links
+    .trim_start()
+    .strip_prefix('<')
+    .and_then(|s| s.split_once('>'))
+  {
+    // Commas in a target URI or quoted title are not link separators.
+    let params = split_header(tail, ',').next().unwrap_or_default();
+    let relation = split_header(params, ';')
+      .skip(1)
+      .filter_map(|param| param.split_once('='))
+      .find(|(name, _)| name.trim().eq_ignore_ascii_case("rel"));
+    if let Some((_, value)) = relation
+      && header_value(value)
+        .split_ascii_whitespace()
+        .any(|name| name.eq_ignore_ascii_case("next"))
+    {
+      return true;
+    }
+    links = tail[params.len()..].strip_prefix(',').unwrap_or_default();
+  }
+  false
 }
 
 fn parse_primary_verified_email(encoded: &[u8]) -> Result<Option<String>, RathError> {
